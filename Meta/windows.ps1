@@ -105,8 +105,8 @@ int main() { return std::vector<DWORD>{GetCurrentProcessId()}.front() == 0; }
     if ($Action -eq 'Build') {
         $env:CMAKE_BUILD_PARALLEL_LEVEL = "$Jobs"
         $env:VCPKG_MAX_CONCURRENCY = "$Jobs"
-        # Build the default targets so that the browser's helper processes are available too.
-        & $python Meta/ladybird.py build --preset $Preset --jobs $Jobs 2>&1 |
+        # The browser target also depends on its helper processes (see UI/CMakeLists.txt).
+        & $python Meta/ladybird.py build --preset $Preset --jobs $Jobs ladybird 2>&1 |
             Tee-Object -FilePath "Build/windows-$($Preset.ToLowerInvariant()).log"
         if ($LASTEXITCODE -ne 0) {
             throw "Ladybird build failed with code $LASTEXITCODE. See Build/windows-$($Preset.ToLowerInvariant()).log."

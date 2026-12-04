@@ -40,7 +40,7 @@ The helper discovers Visual Studio and enters its x64 developer environment. `Ch
 compiles and runs a small program using the Windows SDK and C++ standard library, and checks vcpkg host detection.
 It does not build Ladybird. Rustup may download the pinned Rust toolchain if it is not installed yet.
 
-`Build` invokes upstream's `Meta/ladybird.py` for the default targets, including helper processes.
+`Build` invokes upstream's `Meta/ladybird.py` for the `ladybird` target, which also builds its helper processes.
 The console log is saved to `Build/windows-release.log`. Dependency failures have more detailed logs under
 `Build/vcpkg-release/buildtrees/`; CMake's manifest log is `Build/release/vcpkg-manifest-install.log`.
 `Run` launches the existing browser without rebuilding. The expected executable is `Build/release/bin/ladybird.exe`.
