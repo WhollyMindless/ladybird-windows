@@ -64,6 +64,12 @@ if (NOT DEFINED CACHE{VCPKG_TARGET_TRIPLET} AND NOT DEFINED CACHE{VCPKG_HOST_TRI
     cmake_host_system_information(RESULT os_platform QUERY OS_PLATFORM)
     cmake_host_system_information(RESULT os_name QUERY OS_NAME)
 
+    # A 32-bit CMake (including the one bundled with Visual Studio) reports x86 even on a 64-bit Windows host.
+    # Windows exposes the native architecture to processes running under WOW64 through this environment variable.
+    if (CMAKE_HOST_WIN32 AND NOT "$ENV{PROCESSOR_ARCHITEW6432}" STREQUAL "")
+        set(os_platform "$ENV{PROCESSOR_ARCHITEW6432}")
+    endif()
+
     if(os_platform MATCHES "^(x86_64|AMD64|amd64)$")
         set(arch x64)
     elseif(os_platform STREQUAL "riscv64")
