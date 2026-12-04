@@ -4,6 +4,9 @@ This fork tracks native x64 Windows builds of [Ladybird](https://github.com/Lady
 Upstream already has an experimental Windows UI, Windows platform implementations, and Windows CI.
 This is build and compatibility work on that implementation, rather than a new browser port.
 
+**Status on 2026-12-04: the native browser builds and passes the basic runtime checks below on Windows 11 x64.**
+The development executable is `Build/release/bin/ladybird.exe`; use the run helper below to launch it.
+
 WSL2 remains the upstream-supported Windows route. See the
 [upstream build instructions](BuildInstructionsLadybird.md#windows),
 [Windows support tracker](https://github.com/LadybirdBrowser/ladybird/issues/38), and
@@ -27,6 +30,13 @@ The initial machine had 64 GB RAM and more than 200 GB free; the build uses eigh
 These are the test machine's resources, not measured minimum requirements.
 
 ## Commands
+
+For a new checkout of this work branch:
+
+```powershell
+git clone --branch windows/native-bootstrap https://github.com/WhollyMindless/ladybird-windows.git
+cd ladybird-windows
+```
 
 From the checkout, run:
 
@@ -79,14 +89,34 @@ The standalone host check can be run from a scratch directory:
 cmake -DEXPECTED_TRIPLET=x64-windows -P C:/path/to/ladybird/Meta/CMake/tests/vcpkg_host_triplet.cmake
 ```
 
-## Validation milestones
+## Validation results
 
 - [x] Fork and local upstream remote configured.
 - [x] Native Clang/Rust toolchains available.
 - [x] C++ compiler, Windows SDK, linker, and executable smoke check passed.
 - [x] Reproduced and fixed the 32-bit CMake host-detection failure.
-- [ ] Completed native dependency and browser build.
-- [ ] Launched the native UI and verified page rendering, navigation, and clean shutdown.
+- [x] Completed all 69 native dependencies and the 2,822-step browser build.
+- [x] Headless local HTML rendered the JavaScript result `JavaScript passed: 42` and exited with code 0.
+- [x] Headless HTTPS navigation to `https://example.com` returned the page text and exited with code 0.
+- [x] Headless screenshot produced an inspected 800 x 600 PNG with text, CSS layout, and SVG rendering; exit code 0.
+- [x] Native Qt window displayed the HTTPS page and the local HTML/JavaScript page.
+- [x] Address-bar navigation and Back navigation worked in the native window.
+- [x] Closing the native window exited with code 0, with no browser/helper processes remaining.
 
-Passing the toolchain checks does not establish that the browser builds or runs. Keep the remaining milestones open
-until they have been tested.
+The checks used isolated profiles under `Build/windows-smoke`. They did not change the default browser or choose
+search, privacy, or update preferences on the welcome page. The local rendering evidence is
+`Build/windows-smoke/render.png`; stdout/stderr logs are alongside it. These generated artifacts are not committed.
+
+The tested source is upstream `b9836ce7e6d950e3c75234a02335dc1f9371033f` with this fork's WOW64 configuration fix.
+The toolchain was Visual Studio Build Tools 2026 (MSVC 14.50.35717 and Windows SDK 10.0.26100.0), Clang-CL 20.1.8,
+and Rust 1.98.0 on Windows 11 Pro build 26200. Upstream's pinned dependency manifest supplied Qt 6.11.3.
+
+## Remaining work
+
+This is a development build, not a Windows installer. Keep the DLLs and Qt plugins beside the executable and the
+resources under `Build/release/share`; copying only `ladybird.exe` is insufficient. Packaging, distribution, and the
+upstream Windows alpha tasks remain separate work.
+
+The runtime reports that the origin private file system is unavailable on this platform. Normal window shutdown
+also logged some IPC messages for already-closed connections or pages, although it exited successfully. The smoke
+checks do not establish broad website compatibility, media/device support, accessibility, or production readiness.
