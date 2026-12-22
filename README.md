@@ -1,6 +1,6 @@
 # Ladybird
 
-> This fork tracks experimental native Windows builds. See [Windows setup and progress](Documentation/WindowsNative.md).
+> This fork tracks native Windows x64 builds. See [Windows setup and progress](Documentation/WindowsNative.md).
 
 [Ladybird](https://ladybird.org) is a truly independent web browser, using a novel engine based on web standards.
 
@@ -40,7 +40,7 @@ Download the alpha release for Linux or macOS from [ladybird.org](https://ladybi
 
 To build it yourself, see the [build instructions](Documentation/BuildInstructionsLadybird.md).
 
-Ladybird runs on Linux, macOS, Windows (with WSL2), and many other \*Nixes.
+Ladybird runs on Linux, macOS, Windows (natively or with WSL2), and many other \*Nixes.
 
 ## How do I read the documentation?
 

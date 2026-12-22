@@ -1,25 +1,25 @@
 # Native Windows work in this fork
 
 This fork tracks native x64 Windows builds of [Ladybird](https://github.com/LadybirdBrowser/ladybird).
-Upstream already has an experimental Windows UI, Windows platform implementations, and Windows CI.
-This is build and compatibility work on that implementation, rather than a new browser port.
+The native Windows implementation comes from upstream. This fork adds a CMake host detection fix,
+a regression check, and a PowerShell helper for building and running the browser.
 
-**Status on 2026-12-04: the native browser builds and passes the basic runtime checks below on Windows 11 x64.**
-The development executable is `Build/release/bin/ladybird.exe`; use the run helper below to launch it.
+**2026-12-22 update** — This branch includes [upstream 638fe7cb2ba](https://github.com/LadybirdBrowser/ladybird/commit/638fe7cb2ba93a185864f61d709e582d8dc7329f).
+The [official downloads](https://ladybird.org/download/) currently cover macOS and Linux.
+On Windows, the commands below build and launch `Build/release/bin/ladybird.exe` from source.
 
-WSL2 remains the upstream-supported Windows route. See the
+Upstream documents both native Clang-CL builds and WSL2. See the
 [upstream build instructions](BuildInstructionsLadybird.md#windows),
 [Windows support tracker](https://github.com/LadybirdBrowser/ladybird/issues/38), and
 [Windows alpha tasks](https://github.com/LadybirdBrowser/ladybird/issues/16840).
-Native Windows has remaining feature gaps and release work, including signing, updates, and crash reporting.
 
 ## Prerequisites
 
 - Windows 11 x64 and PowerShell 7.
 - Git and Python 3.12 on `PATH`.
 - Visual Studio Build Tools with Desktop development with C++, the Windows SDK, and C++ CMake tools (including Ninja).
-- LLVM/Clang-CL. The initial build uses [LLVM 20.1.8 for Windows x64](https://github.com/llvm/llvm-project/releases/tag/llvmorg-20.1.8),
-  matching upstream's Windows CI fallback version. Upstream's compiler checker enforces its minimum version.
+- [LLVM 22.1.8 for Windows x64](https://github.com/llvm/llvm-project/releases/tag/llvmorg-22.1.8),
+  matching the version in upstream's Windows CI.
 - [Rust through rustup](https://rustup.rs/). The repository's `rust-toolchain.toml` selects the required toolchain;
   the initial checkout pins Rust 1.98.0.
 - CMake 3.30 or later. Visual Studio's bundled CMake is sufficient with the architecture fix in this fork.
@@ -89,7 +89,7 @@ The standalone host check can be run from a scratch directory:
 cmake -DEXPECTED_TRIPLET=x64-windows -P C:/path/to/ladybird/Meta/CMake/tests/vcpkg_host_triplet.cmake
 ```
 
-## Validation results
+## Initial validation on 2026-12-04
 
 - [x] Fork and local upstream remote configured.
 - [x] Native Clang/Rust toolchains available.
@@ -111,12 +111,14 @@ The tested source is upstream `b9836ce7e6d950e3c75234a02335dc1f9371033f` with th
 The toolchain was Visual Studio Build Tools 2026 (MSVC 14.50.35717 and Windows SDK 10.0.26100.0), Clang-CL 20.1.8,
 and Rust 1.98.0 on Windows 11 Pro build 26200. Upstream's pinned dependency manifest supplied Qt 6.11.3.
 
-## Remaining work
+The initial build reported that the origin private file system was unavailable. Normal window shutdown
+also logged some IPC messages for already-closed connections or pages, although it exited successfully.
+Upstream has since [implemented the origin private file system on Windows](https://github.com/LadybirdBrowser/ladybird/commit/6a29b28206e).
+
+## Distribution and limitations
 
 This is a development build, not a Windows installer. Keep the DLLs and Qt plugins beside the executable and the
 resources under `Build/release/share`; copying only `ladybird.exe` is insufficient. Packaging, distribution, and the
 upstream Windows alpha tasks remain separate work.
 
-The runtime reports that the origin private file system is unavailable on this platform. Normal window shutdown
-also logged some IPC messages for already-closed connections or pages, although it exited successfully. The smoke
-checks do not establish broad website compatibility, media/device support, accessibility, or production readiness.
+The smoke checks do not establish broad website compatibility, media/device support, accessibility, or production readiness.

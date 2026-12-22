@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-Checks, builds, or runs the experimental native Windows browser.
+Checks, builds, or runs the native Windows browser.
 .EXAMPLE
 pwsh -File Meta/windows.ps1 -Action Check
 .EXAMPLE
