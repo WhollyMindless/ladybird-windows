@@ -152,7 +152,6 @@ pub(crate) fn compute_fragment_ownership_for_block(
     layout_arena: &impl PaintRead,
     block: NodeSlotId,
 ) -> Vec<(NodeSlotId, FragmentOwnershipFilter)> {
-    let pieces = layout_arena.committed_side_data(block).inline_box_pieces().to_vec();
     let mut block_filter = FragmentOwnershipFilter::everything();
 
     let mut owners: Vec<NodeSlotId> = Vec::new();
@@ -167,7 +166,7 @@ pub(crate) fn compute_fragment_ownership_for_block(
             owners.len() - 1
         };
 
-    for piece in &pieces {
+    for piece in layout_arena.committed_side_data(block).inline_box_pieces() {
         if piece.fragment_count == 0 {
             continue;
         }
@@ -205,38 +204,26 @@ pub(crate) fn compute_fragment_ownership_for_block(
     owners_with_filters
 }
 
-/// Takes the fragment ownership filter `paintable` was assigned, or the one it held before its recommit.
-fn take_previous_fragment_ownership(
-    layout_arena: &mut impl PaintableRowsWrite,
-    paintable: NodeSlotId,
-) -> Option<std::sync::Arc<FragmentOwnershipFilter>> {
-    let assigned = layout_arena
-        .committed_side_data_mut(paintable)
-        .fragment_ownership
-        .take();
-    assigned.or_else(|| {
-        layout_arena
-            .paintable_side_data_mut(paintable)
-            .fragment_ownership_before_recommit
-            .take()
-    })
-}
-
 fn assign_for_block(layout_arena: &mut impl PaintableRowsWrite, block: NodeSlotId) {
     use crate::painting::record::change_ticks::RowPaintChange;
     let owners_with_filters = compute_fragment_ownership_for_block(&*layout_arena, block);
     // Start every piece's box from a clean slate. A box whose filter changes paints a
     // different selection of the block's fragments.
-    let pieces = layout_arena.committed_side_data(block).inline_box_pieces().to_vec();
+    let piece_nodes: Vec<_> = layout_arena
+        .committed_side_data(block)
+        .inline_box_pieces()
+        .iter()
+        .map(|piece| piece.node)
+        .collect();
     let mut boxes_with_previous_filters = Vec::new();
-    for piece in &pieces {
-        if let Some(paintable) = piece_paintable_of(&*layout_arena, piece.node)
-            && let Some(previous) = take_previous_fragment_ownership(layout_arena, paintable)
+    for node in piece_nodes {
+        if let Some(paintable) = piece_paintable_of(&*layout_arena, node)
+            && let Some(previous) = layout_arena.take_previous_fragment_ownership(paintable)
         {
             boxes_with_previous_filters.push((paintable, previous));
         }
     }
-    if let Some(previous) = take_previous_fragment_ownership(layout_arena, block) {
+    if let Some(previous) = layout_arena.take_previous_fragment_ownership(block) {
         boxes_with_previous_filters.push((block, previous));
     }
     for (owner, filter) in owners_with_filters {

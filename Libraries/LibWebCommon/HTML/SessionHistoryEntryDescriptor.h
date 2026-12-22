@@ -108,6 +108,22 @@ struct PendingSessionHistoryEntryDescriptor {
     Optional<String> directive_state_value;
 };
 
+// The fields population and afterDocumentPopulated set on the continuation's target entry.
+struct HistoryEntryUpdates {
+    Optional<URL::URL> url;
+    bool replace_fragment_directive { false };
+    Optional<String> fragment_directive;
+    bool clear_classic_history_api_state { false };
+    Optional<SessionHistoryDocumentStateDescriptor> replacement_document_state;
+    Optional<HTTP::Cookie::SameSiteStatus> navigation_same_site_status;
+    bool clear_resource { false };
+    bool ever_populated { false };
+    Optional<URL::Origin> origin;
+    Optional<SerializedPolicyContainer> history_policy_container;
+    Optional<Fetch::Infrastructure::RequestReferrerType> request_referrer;
+    bool clear_navigable_target_name { false };
+};
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
 struct SessionHistoryNestedHistoryDescriptor {
     CrossProcessId id;
@@ -116,7 +132,7 @@ struct SessionHistoryNestedHistoryDescriptor {
 
 // https://html.spec.whatwg.org/multipage/history.html#session-history-entry
 
-WEBCOMMON_API SessionHistoryEntryDescriptor create_initial_session_history_entry_descriptor(CrossProcessId document_state_id, Optional<URL::URL> about_base_url, Utf16String navigable_target_name);
+WEBCOMMON_API SessionHistoryEntryDescriptor create_initial_session_history_entry_descriptor(CrossProcessId document_state_id, CrossProcessId directive_state_id, Optional<URL::URL> about_base_url, Utf16String navigable_target_name);
 
 WEBCOMMON_API PendingSessionHistoryEntryDescriptor create_pending_session_history_entry_descriptor(SessionHistoryEntryDescriptor);
 
@@ -127,6 +143,12 @@ WEBCOMMON_API SessionHistoryEntryIdentity session_history_entry_identity(Session
 }
 
 namespace IPC {
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::HistoryEntryUpdates const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::HistoryEntryUpdates> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SessionHistoryEntryDescriptor const&);

@@ -15,7 +15,6 @@ namespace Web {
 
 class CSSPixels;
 
-enum class NavigationTarget : u8;
 enum class ScrollGesturePhase : u8;
 enum class WheelDeltaPrecision : u8;
 
@@ -75,11 +74,10 @@ enum class AllowMultipleFiles;
 struct BroadcastChannelMessage;
 struct EmbedderPolicy;
 class EnvironmentId;
-struct HistoryNavigationPopulation;
 enum class HistoryStepResult;
 struct MessageDescriptor;
+struct NavigationPopulation;
 struct NavigationPopulationRequest;
-struct NavigationPopulationResult;
 struct NavigationStartRequest;
 struct OpenerPolicy;
 struct OpenerPolicyEnforcementResult;
@@ -88,6 +86,7 @@ struct PostedBroadcastChannelMessage;
 struct PostedMessageDescriptor;
 struct PreparedNavigationDescriptor;
 struct ReplicatedContainerState;
+enum class ResponseBodyAdopted : bool;
 enum class SandboxingFlagSet : u32;
 class SelectedFile;
 struct SerializedPolicyContainer;

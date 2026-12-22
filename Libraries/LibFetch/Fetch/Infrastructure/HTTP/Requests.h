@@ -61,6 +61,27 @@ public:
         Include,
     };
 
+    struct URLCredentials {
+        ByteString realm;
+    };
+
+    // https://fetch.spec.whatwg.org/#authentication-entry
+    struct AuthenticationEntry {
+        u64 id { 0 };
+        Vector<u64> previously_sent_ids;
+    };
+
+    // The entry whose credentials the next fetch of the URL sends, which navigating selected.
+    struct AuthenticationEntryForURL {
+        String url_without_fragment;
+        u64 id { 0 };
+    };
+
+    // The response to the challenge is the request's response, and the end user is not prompted.
+    struct ChallengeHandled { };
+
+    using Authentication = Variant<Empty, URLCredentials, AuthenticationEntry, AuthenticationEntryForURL, ChallengeHandled>;
+
     using Destination = RequestDestination;
 
     enum class Initiator {
@@ -211,6 +232,11 @@ public:
     [[nodiscard]] bool keepalive() const { return m_keepalive; }
     void set_keepalive(bool keepalive) { m_keepalive = keepalive; }
 
+    // NB: A random ID that the request keeps across its redirects, and that its clones share, so that the requests of
+    //     one redirect chain are known as one after they leave the process.
+    [[nodiscard]] u64 redirect_chain_id() const { return m_redirect_chain_id; }
+    void set_redirect_chain_id(u64 id) { m_redirect_chain_id = id; }
+
     [[nodiscard]] Optional<InitiatorType> const& initiator_type() const { return m_initiator_type; }
     void set_initiator_type(Optional<InitiatorType> initiator_type) { m_initiator_type = move(initiator_type); }
 
@@ -223,6 +249,29 @@ public:
     [[nodiscard]] Optional<Destination> const& destination() const { return m_destination; }
     void set_destination(Optional<Destination> destination) { m_destination = move(destination); }
 
+    // AD-HOC: The destination of the request that a Request object was created from.
+    [[nodiscard]] Optional<Destination> const& original_destination() const { return m_original_destination; }
+    void set_original_destination(Optional<Destination> destination) { m_original_destination = move(destination); }
+
+    // AD-HOC: The URLs that the request was redirected from before a service worker got it in a fetch event, whose
+    //         request has only the URL after them in its URL list.
+    //         https://github.com/whatwg/fetch/issues/1335
+    [[nodiscard]] Vector<URL::URL> const& redirect_chain() const { return m_redirect_chain; }
+    void set_redirect_chain(Vector<URL::URL> redirect_chain) { m_redirect_chain = move(redirect_chain); }
+
+    template<typename Callback>
+    void for_each_url_from_redirect_chain_on(Callback callback) const
+    {
+        for (auto const& url : m_redirect_chain) {
+            if (callback(url) == IterationDecision::Break)
+                return;
+        }
+        for (auto const& url : m_url_list) {
+            if (callback(url) == IterationDecision::Break)
+                return;
+        }
+    }
+
     [[nodiscard]] Priority const& priority() const { return m_priority; }
     void set_priority(Priority priority) { m_priority = priority; }
 
@@ -231,7 +280,10 @@ public:
 
     [[nodiscard]] HTTP::Cookie::SameSiteStatus same_site_status() const;
     [[nodiscard]] HTTP::Cookie::SameSiteContext same_site_context() const;
+    [[nodiscard]] URL::Origin const* initiator_origin_other_than_client() const;
     void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
+    [[nodiscard]] bool uses_top_level_navigation_state() const { return m_uses_top_level_navigation_state; }
+    void set_uses_top_level_navigation_state(bool uses_top_level_navigation_state) { m_uses_top_level_navigation_state = uses_top_level_navigation_state; }
 
     [[nodiscard]] Optional<URL::Origin> const& top_level_navigation_initiator_origin() const { return m_top_level_navigation_initiator_origin; }
     void set_top_level_navigation_initiator_origin(Optional<URL::Origin> top_level_navigation_initiator_origin) { m_top_level_navigation_initiator_origin = move(top_level_navigation_initiator_origin); }
@@ -251,6 +303,12 @@ public:
 
     [[nodiscard]] bool use_url_credentials() const { return m_use_url_credentials; }
     void set_use_url_credentials(bool use_url_credentials) { m_use_url_credentials = use_url_credentials; }
+
+    [[nodiscard]] Authentication const& authentication() const { return m_authentication; }
+    void set_authentication(Authentication authentication) { m_authentication = move(authentication); }
+
+    [[nodiscard]] bool prompts_for_credentials() const { return m_prompts_for_credentials; }
+    void set_prompts_for_credentials(bool prompts_for_credentials) { m_prompts_for_credentials = prompts_for_credentials; }
 
     [[nodiscard]] HTTP::CacheMode cache_mode() const { return m_cache_mode; }
     void set_cache_mode(HTTP::CacheMode cache_mode) { m_cache_mode = cache_mode; }
@@ -294,6 +352,9 @@ public:
     [[nodiscard]] Vector<URL::URL>& url_list() { return m_url_list; }
     void set_url_list(Vector<URL::URL> url_list) { m_url_list = move(url_list); }
 
+    [[nodiscard]] bool redirected_by_extension() const { return m_redirected_by_extension; }
+    void set_redirected_by_extension(bool value) { m_redirected_by_extension = value; }
+
     [[nodiscard]] u8 redirect_count() const { return m_redirect_count; }
     void set_redirect_count(u8 redirect_count) { m_redirect_count = redirect_count; }
 
@@ -334,6 +395,7 @@ public:
     [[nodiscard]] bool destination_is_script_like() const;
 
     [[nodiscard]] bool is_subresource_request() const;
+    [[nodiscard]] bool is_non_subresource_request() const;
     [[nodiscard]] bool is_navigation_request() const;
 
     [[nodiscard]] RedirectTaint redirect_taint() const;
@@ -424,6 +486,8 @@ private:
     // "track", "video", "xmlhttprequest", or "other". Unless stated otherwise it is null. [RESOURCE-TIMING]
     Optional<InitiatorType> m_initiator_type;
 
+    u64 m_redirect_chain_id { 0 };
+
     // https://fetch.spec.whatwg.org/#request-service-workers-mode
     // A request has an associated service-workers mode, that is "all" or "none". Unless stated otherwise it is "all".
     ServiceWorkersMode m_service_workers_mode { ServiceWorkersMode::All };
@@ -441,6 +505,8 @@ private:
     // NOTE: These are reflected on RequestDestination except for "serviceworker" and "webidentity" as fetches with
     //       those destinations skip service workers.
     Optional<Destination> m_destination;
+    Optional<Destination> m_original_destination;
+    Vector<URL::URL> m_redirect_chain;
 
     // https://fetch.spec.whatwg.org/#request-priority
     // A request has an associated priority, which is "high", "low", or "auto". Unless stated otherwise it is "auto".
@@ -455,6 +521,9 @@ private:
     OriginType m_origin { Origin::Client };
 
     Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
+
+    // AD-HOC: Whether the request uses the cookies and network partition of a top-level navigation, though it is not one.
+    bool m_uses_top_level_navigation_state { false };
 
     // https://fetch.spec.whatwg.org/#request-top-level-navigation-initiator-origin
     // A request has an associated top-level navigation initiator origin, which is an origin or null. Unless stated otherwise it is null.
@@ -496,6 +565,13 @@ private:
     //       authentication entry. Modern specifications avoid setting this flag, since putting credentials in URLs is
     //       discouraged, but some older features set it for compatibility reasons.
     bool m_use_url_credentials { false };
+
+    // AD-HOC: The credentials that the request sends once a 401 response has challenged it. The spec keeps them in
+    //         the request's current URL, where every process would see them.
+    Authentication m_authentication;
+
+    // AD-HOC: Whether the end user may be prompted for the credentials that a response to the request asks for.
+    bool m_prompts_for_credentials { true };
 
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     // A request has an associated cache mode, which is "default", "no-store", "reload", "no-cache", "force-cache", or
@@ -559,6 +635,7 @@ private:
     // A request has an associated redirect count. Unless stated otherwise, it is zero.
     // NOTE: '4.4. HTTP-redirect fetch' infers a limit of 20.
     u8 m_redirect_count { 0 };
+    bool m_redirected_by_extension { false };
 
     // https://fetch.spec.whatwg.org/#concept-request-response-tainting
     // A request has an associated response tainting, which is "basic", "cors", or "opaque". Unless stated otherwise,

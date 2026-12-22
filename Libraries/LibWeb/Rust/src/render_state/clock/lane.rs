@@ -141,10 +141,15 @@ fn retire(lanes: Lanes) {
 }
 
 /// On the render owner: drops the slot of a retired document, whose lanes it lets go of.
-pub(in crate::render_state) fn retire_slot(slot: Option<LaneSlot>) {
+pub(in crate::render_state) fn retire_slot(slot: Option<Box<LaneSlot>>) {
     if let Some(mut slot) = slot {
         retire(std::mem::take(&mut slot.lanes));
     }
+}
+
+/// Lets go of the lanes of `document`, which presents no frame again, with the forks of its render state they hold.
+pub(in crate::render_state) fn retire_lanes(document: DocumentId) {
+    with_slot(document, |slot| retire(std::mem::take(&mut slot.lanes)));
 }
 
 /// What hands the lane of a frame the pieces the Paint thread makes, once it presented the frame.
@@ -333,15 +338,17 @@ pub(super) fn tick(ticks: &Arc<ClockTicks>) {
 
 impl LaneSlot {
     /// The slot `slot` holds for the lanes of the document `ticks` belong to, which it makes where it holds none yet.
-    fn of<'a>(slot: &'a mut Option<LaneSlot>, ticks: &Arc<ClockTicks>) -> &'a mut LaneSlot {
-        slot.get_or_insert_with(|| LaneSlot {
-            ticks: Arc::clone(ticks),
-            sampled: 0,
-            lanes: Lanes::None,
-            presented: false,
-            last_move: None,
-            nested: None,
-            taken_in: None,
+    fn of<'a>(slot: &'a mut Option<Box<LaneSlot>>, ticks: &Arc<ClockTicks>) -> &'a mut LaneSlot {
+        slot.get_or_insert_with(|| {
+            Box::new(LaneSlot {
+                ticks: Arc::clone(ticks),
+                sampled: 0,
+                lanes: Lanes::None,
+                presented: false,
+                last_move: None,
+                nested: None,
+                taken_in: None,
+            })
         })
     }
 

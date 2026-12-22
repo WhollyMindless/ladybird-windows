@@ -9,109 +9,86 @@
 #include <AK/Optional.h>
 #include <LibCompositing/DisplayList/DisplayListResourceIds.h>
 #include <LibGC/Function.h>
-#include <LibGfx/Forward.h>
-#include <LibWeb/HTML/Canvas/CanvasHost.h>
-#include <LibWeb/HTML/Canvas/CanvasSettings.h>
+#include <LibGfx/DecodedImageFrame.h>
+#include <LibGfx/Size.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/WebIDL/Types.h>
+
+// Defined in Bindings/Rust/src/html/html_canvas_element.rs.
+extern "C" {
+Gfx::DecodedImageFrame const* web_html_canvas_element_bitmap_renderer_frame(Web::DOM::Node const*);
+bool web_html_canvas_element_is_origin_clean(Web::DOM::Node const*);
+void web_html_canvas_element_prepare_for_compositing(Web::DOM::Node*);
+void web_html_canvas_element_present(Web::DOM::Node*);
+bool web_html_canvas_element_flush_webgl_commands(Web::DOM::Node*);
+void web_html_canvas_element_ensure_backing_storage(Web::DOM::Node*);
+void web_html_canvas_element_notify_backing_storage_lost(Web::DOM::Node*);
+}
 
 namespace Web::HTML {
 
-class HTMLCanvasElement final
-    : public HTMLElement
-    , public CanvasHost {
+class HTMLCanvasElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLCanvasElement, HTMLElement);
 
 public:
-    using RenderingContext = Variant<GC::Ref<CanvasRenderingContext2D>, GC::Ref<WebGL::WebGLRenderingContext>, GC::Ref<WebGL::WebGL2RenderingContext>, GC::Ref<ImageBitmapRenderingContext>, Empty>;
-
     virtual ~HTMLCanvasElement() override;
 
-    // ^CanvasHost
-    virtual Gfx::IntSize bitmap_size_for_canvas() const override;
-    virtual Canvas2DContextBase* canvas_2d_context() const override;
-    virtual WebGL::WebGLRenderingContextBase* canvas_webgl_context() const override;
-    virtual ImageBitmapRenderingContext* canvas_bitmap_renderer_context() const override;
-    virtual Page& canvas_page() override;
-    virtual DOM::EventTarget& canvas_event_target() override { return *this; }
-    virtual JS::Object& canvas_relevant_global_object() const override;
-    virtual GC::Ptr<Bindings::Wrappable> canvas_relevant_global_impl() const override;
-    virtual void did_change_canvas_content() override;
-    virtual void did_create_canvas_backing_storage() override;
-    virtual CSS::FontComputer& canvas_font_computer() override;
-    virtual CSS::ComputationContext canvas_font_computation_context() override;
-    virtual CSS::ColorResolutionStyle canvas_color_resolution_style() override;
-    virtual CSSPixelRect canvas_viewport_rect() const override;
-    virtual Optional<Gfx::DecodedImageFrame> get_srgb_frame_from_surface() override;
-    virtual bool is_origin_clean() const override;
+    Gfx::IntSize bitmap_size_for_canvas() const;
+    void did_change_canvas_content();
+    void did_create_canvas_backing_storage();
+    CSS::ColorResolutionStyle canvas_color_resolution_style();
+    CSSPixelRect canvas_viewport_rect() const;
 
-    JS::ThrowCompletionOr<RenderingContext> get_context(Utf16View type, JS::Value options);
-    enum class HasOrCreatedContext {
-        No,
-        Yes,
-    };
-    HasOrCreatedContext create_2d_context(CanvasRenderingContext2DSettings);
-    RenderingContext const& context() const { return m_context; }
+    // https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-context-mode
+    using ContextMode = DOM::RustFFI::CanvasContextMode;
+    ContextMode context_mode() const { return DOM::RustFFI::rust_html_canvas_context_mode(this); }
 
-    WebIDL::UnsignedLong width() const;
-    WebIDL::UnsignedLong height() const;
+    // The valid output bitmap of an ImageBitmapRenderingContext, which stays valid until the output bitmap changes, or
+    // null if the canvas has none.
+    Gfx::DecodedImageFrame const* bitmap_renderer_frame() const { return web_html_canvas_element_bitmap_renderer_frame(this); }
 
-    WebIDL::ExceptionOr<void> set_width(WebIDL::UnsignedLong);
-    WebIDL::ExceptionOr<void> set_height(WebIDL::UnsignedLong);
+    // The bitmap of the canvas in the color space of its context, with that color space.
+    Optional<Gfx::DecodedImageFrame> get_frame_from_surface();
+    bool is_origin_clean() const { return web_html_canvas_element_is_origin_clean(this); }
 
-    bool is_placeholder() const { return m_is_placeholder; }
+    WebIDL::UnsignedLong width() const { return DOM::RustFFI::rust_html_canvas_width(this); }
+    WebIDL::UnsignedLong height() const { return DOM::RustFFI::rust_html_canvas_height(this); }
 
-    WebIDL::ExceptionOr<GC::Ref<OffscreenCanvas>> transfer_control_to_offscreen();
+    bool is_placeholder() const { return context_mode() == ContextMode::Placeholder; }
+
     WEB_API static void placeholder_frame_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean);
     virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
-    WebIDL::ExceptionOr<Utf16String> to_data_url(Utf16View type, Optional<JS::Value> quality);
-    WebIDL::ExceptionOr<void> to_blob(GC::Ref<WebIDL::CallbackType> callback, Utf16View type, Optional<JS::Value> quality);
+    GC::Ref<MediaCapture::MediaStream> capture_stream(Optional<double> frame_request_rate);
 
-    WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> capture_stream(Optional<double> frame_request_rate);
-
-    void prepare_for_compositing();
-    bool has_unpresented_content() const { return m_canvas_content_dirty; }
-    void notify_compositor_backing_storage_lost();
-    void set_canvas_content_dirty();
-    GC::Ptr<HTML::CanvasRenderingContext2D> canvas_rendering_context_2d() const
-    {
-        if (auto const* context = m_context.get_pointer<GC::Ref<HTML::CanvasRenderingContext2D>>())
-            return *context;
-        return nullptr;
-    }
+    void prepare_for_compositing() { web_html_canvas_element_prepare_for_compositing(this); }
+    void notify_compositor_backing_storage_lost() { web_html_canvas_element_notify_backing_storage_lost(this); }
+    // Presents what the context drew, whether the canvas has a box or not.
+    void present_context() { web_html_canvas_element_present(this); }
+    // Sends what a WebGL context drew to the Compositor. Returns whether the canvas has one.
+    bool flush_webgl_commands() { return web_html_canvas_element_flush_webgl_commands(this); }
 
     Optional<Compositing::CanvasId> canvas_id() const;
+    Compositor::CompositorConnection* canvas_compositor() const;
 
     Optional<Gfx::IntSize> canvas_surface_content_size() const;
 
-    void ensure_backing_storage();
+    void ensure_backing_storage() { web_html_canvas_element_ensure_backing_storage(this); }
 
 private:
     explicit HTMLCanvasElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
     virtual void finalize() override;
-    virtual void visit_edges(Cell::Visitor&) override;
 
-    template<typename ContextType>
-    JS::ThrowCompletionOr<HasOrCreatedContext> create_webgl_context(JS::Value options);
-    HasOrCreatedContext create_bitmap_renderer_context(bool alpha);
-    JS::ThrowCompletionOr<void> throw_if_control_transferred_to_offscreen() const;
-    void reset_context_to_default_state();
-    void notify_context_about_canvas_size_change();
-    void did_commit_placeholder_frame(Gfx::IntSize, bool origin_clean);
+    void did_commit_placeholder_frame(Gfx::IntSize);
 
-    Variant<GC::Ref<HTML::CanvasRenderingContext2D>, GC::Ref<WebGL::WebGLRenderingContext>, GC::Ref<WebGL::WebGL2RenderingContext>, GC::Ref<ImageBitmapRenderingContext>, Empty> m_context;
-    bool m_canvas_content_dirty { false };
+    Optional<u64> m_canvas_connection_serial;
 
     void notify_capture_sources_about_changed_content();
     // What each captureStream() that still has a live track captures.
     Vector<NonnullRefPtr<MediaCapture::CanvasCaptureSource>> m_capture_sources;
-
-    bool m_is_placeholder { false };
-    Optional<Compositing::CanvasId> m_placeholder_canvas_id;
-    bool m_placeholder_frame_is_origin_clean { true };
 };
 
 }

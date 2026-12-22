@@ -9,6 +9,7 @@ set(SOURCES
     ElapsedTimer.cpp
     Environment.cpp
     EventLoop.cpp
+    EventLoopFFI.cpp
     EventLoopImplementation.cpp
     EventReceiver.cpp
     File.cpp
@@ -49,7 +50,6 @@ if (WIN32)
         MappedFileWindows.cpp
         ProcessWindows.cpp
         SocketWindows.cpp
-        SocketpairWindows.cpp
         SystemWindows.cpp
         TCPServerWindows.cpp
         UDPServerWindows.cpp
@@ -70,6 +70,10 @@ else()
     )
 endif()
 
+if (LADYBIRD_PGO_GENERATE)
+    list(APPEND SOURCES ProcessProfileCounters.cpp)
+endif()
+
 include(CheckIncludeFile)
 
 check_include_file(sys/inotify.h HAVE_INOTIFY)
@@ -78,6 +82,10 @@ if (HAVE_INOTIFY)
     list(APPEND SOURCES FileWatcherInotify.cpp)
 else()
     list(APPEND SOURCES FileWatcherUnimplemented.cpp)
+endif()
+
+if (LINUX)
+    list(APPEND SOURCES Zygote.cpp)
 endif()
 
 # FIXME: Implement MemoryPressure for *BSD
@@ -103,6 +111,7 @@ else ()
 endif()
 
 if (APPLE AND NOT IOS)
+    list(APPEND SOURCES Platform/MainDispatchQueueMacOS.mm)
     list(APPEND SOURCES Platform/TaskRoleMacOS.cpp)
     list(APPEND SOURCES Platform/ThreadQoSMacOS.cpp)
 endif()
@@ -127,7 +136,7 @@ if (APPLE)
 endif()
 
 ladybird_lib(LibCore core EXPLICIT_SYMBOL_EXPORT)
-target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec mimalloc)
+target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec)
 
 # Development builds are in no stage of development, and leave it out of their product name.
 set(browser_is_release_build 0)
@@ -139,7 +148,7 @@ if (NOT LADYBIRD_VERSION STREQUAL "")
         set(browser_is_final_release 1)
     endif()
 endif()
-string(JOIN " " browser_product_name "Ladybird" ${browser_release_stage})
+string(JOIN " " browser_product_name "${LADYBIRD_BROWSER_NAME}" ${browser_release_stage})
 configure_file(BrowserVersion.h.in BrowserVersion.h @ONLY)
 if (ENABLE_INSTALL_HEADERS)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/BrowserVersion.h" COMPONENT Lagom_Development

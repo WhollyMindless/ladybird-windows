@@ -13,11 +13,12 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use super::class::{Class, ExternalMemorySize, GcCell, MIN_CELL_SIZE, class_of};
+use libgc_api::layout::MIN_CELL_SIZE;
+
+use super::class::{Class, ExternalMemorySize, GcCell, class_of};
 use super::class_id::ClassId;
 use super::defer_gc::DeferGc;
 use super::visitor::{Trace, Visitor};
@@ -28,33 +29,26 @@ use crate::layout::cell::{CellHeader, CellKind, Gc};
 #[repr(C, align(8))]
 pub struct EmbedderCell<T> {
     header: CellHeader,
-    value: ValueWithRoomForFreeListLink<T>,
-}
-
-/// LibGC keeps the link to the next free cell in the bytes after the header of a free cell, so a cell has at least
-/// MIN_CELL_SIZE bytes however small its value is.
-#[repr(C)]
-union ValueWithRoomForFreeListLink<T> {
-    value: ManuallyDrop<T>,
-    _room_for_free_list_link: [MaybeUninit<u8>; MIN_CELL_SIZE - size_of::<CellHeader>()],
+    value: T,
 }
 
 const _: () = assert!(size_of::<EmbedderCell<()>>() == MIN_CELL_SIZE);
-const _: () = assert!(size_of::<EmbedderCell<u64>>() == 32);
+const _: () = assert!(size_of::<EmbedderCell<u8>>() == MIN_CELL_SIZE);
+const _: () = assert!(size_of::<EmbedderCell<u16>>() == MIN_CELL_SIZE);
+const _: () = assert!(size_of::<EmbedderCell<[u32; 3]>>() == 24);
+const _: () = assert!(size_of::<EmbedderCell<u64>>() == 24);
+const _: () = assert!(size_of::<EmbedderCell<[u64; 2]>>() == 32);
 
-impl<T> Drop for EmbedderCell<T> {
-    fn drop(&mut self) {
-        // SAFETY: The union holds a value, which nothing has dropped: the cell is dropped once, by LibGC's destroy.
-        unsafe { ManuallyDrop::drop(&mut self.value.value) };
-    }
+impl<T> EmbedderCell<T> {
+    /// The offset of the value in the cell, for an embedder whose other language reads a field of the value.
+    pub const VALUE_OFFSET: usize = core::mem::offset_of!(Self, value);
 }
 
 impl<T> Deref for EmbedderCell<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: The union holds a value for as long as the cell lives.
-        unsafe { &self.value.value }
+        &self.value
     }
 }
 
@@ -153,9 +147,7 @@ impl<T: EmbedderValue> EmbedderClass<T> {
         let allocator = vm.heap().embedder_class_allocator(&self.class);
         vm.heap().allocate_in(allocator, |defer_gc| EmbedderCell {
             header: CellHeader::for_class(&self.class),
-            value: ValueWithRoomForFreeListLink {
-                value: ManuallyDrop::new(build(defer_gc)),
-            },
+            value: build(defer_gc),
         })
     }
 

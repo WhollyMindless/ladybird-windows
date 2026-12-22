@@ -25,9 +25,10 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 
 namespace Web::HTML {
@@ -35,7 +36,7 @@ namespace Web::HTML {
 GC_DEFINE_ALLOCATOR(BrowsingContext);
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(GC::Ref<Page> page, GC::Ref<HTML::BrowsingContext> opener, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
+BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(GC::Ref<Page> page, GC::Ref<HTML::BrowsingContext> opener, Optional<URL::Origin> determined_origin, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id, SandboxingFlagSet popup_sandboxing_flags)
 {
     // 1. Let openerTopLevelBrowsingContext be opener's top-level traversable's active browsing context.
     // 2. Let group be openerTopLevelBrowsingContext's group.
@@ -43,7 +44,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_auxili
     // NB: The UI process holds the group.
 
     // 4. Set browsingContext and document be the result of creating a new browsing context and document with opener's active document, null, and group.
-    auto [browsing_context, document] = create_a_new_browsing_context_and_document(page, opener->active_document(), nullptr, {}, {}, document_id, move(environment_id));
+    auto [browsing_context, document] = create_a_new_browsing_context_and_document(page, opener->active_document(), nullptr, {}, move(determined_origin), document_id, move(environment_id), popup_sandboxing_flags);
 
     // 5. Set browsingContext's is auxiliary to true.
     browsing_context->m_is_auxiliary = true;
@@ -73,10 +74,13 @@ static void populate_with_html_head_body(GC::Ref<DOM::Document> document)
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context
-BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsing_context_and_document(GC::Ref<Page> page, GC::Ptr<DOM::Document> creator, GC::Ptr<DOM::Element> embedder, GC::Ptr<WindowProxy> existing_window_proxy, Optional<URL::Origin> determined_origin, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
+BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsing_context_and_document(GC::Ref<Page> page, GC::Ptr<DOM::Document> creator, GC::Ptr<DOM::Element> embedder, GC::Ptr<WindowProxy> existing_window_proxy, Optional<URL::Origin> determined_origin, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id, SandboxingFlagSet popup_sandboxing_flags)
 {
     // 1. Let browsingContext be a new browsing context.
     GC::Ref<BrowsingContext> browsing_context = *GC::Heap::the().allocate<BrowsingContext>(page);
+
+    // AD-HOC: Set before the sandboxing flags below are determined. See https://github.com/whatwg/html/issues/13334
+    browsing_context->set_popup_sandboxing_flag_set(popup_sandboxing_flags);
 
     // 2. Let unsafeContextCreationTime be the unsafe shared current time.
     [[maybe_unused]] auto unsafe_context_creation_time = HighResolutionTime::unsafe_shared_current_time();
@@ -102,9 +106,21 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     // 6. Let sandboxFlags be the result of determining the creation sandboxing flags given browsingContext and embedder.
     auto sandbox_flags = determine_the_creation_sandboxing_flags(*browsing_context, embedder);
 
+    // NB: The Hub derives the nonce of a child navigable's new opaque origin and the ID of its window's environment from
+    //     the document's ID, as it hears of the document only once it is created.
+    auto new_document_id = document_id.has_value() ? *document_id : page->client().allocate_cross_process_id();
+    if (embedder && !environment_id.has_value())
+        environment_id = page->client().derive_environment_id(new_document_id);
+
+    Optional<URL::Origin::OpaqueData::Nonce> sandboxed_origin_nonce;
+    if (embedder && !determined_origin.has_value())
+        sandboxed_origin_nonce = page->client().derive_sandboxed_origin_nonce(new_document_id);
+
     // 7. Let origin be the result of determining the origin given about:blank, sandboxFlags, and creatorOrigin.
-    // NB: The UI process determined the origin of a document it held first.
-    auto origin = determined_origin.has_value() ? determined_origin.release_value() : determine_the_origin(URL::about_blank(), sandbox_flags, creator_origin);
+    // NB: The Hub may have already determined the origin.
+    auto origin = determined_origin.has_value()
+        ? determined_origin.release_value()
+        : determine_the_origin(URL::about_blank(), sandbox_flags, creator_origin, sandboxed_origin_nonce);
 
     // 8. Let permissionsPolicy be the result of creating a permissions policy given embedder and origin. [PERMISSIONSPOLICY]
     auto permissions_policy = NavigableContainer::create_a_permissions_policy(as_if<NavigableContainer>(embedder.ptr()), origin);
@@ -118,28 +134,15 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
         agent_cluster_id = creator->relevant_settings_object().agent_cluster_id();
     auto agent_cluster_cross_origin_isolation_mode = creator ? creator->relevant_settings_object().agent_cluster_cross_origin_isolation_mode() : CrossOriginIsolationMode::None;
 
-    GC::Ptr<Window> window;
-
     // 10. Let realm execution context be the result of creating a new realm given agent and the following customizations:
-    auto realm_execution_context = Bindings::create_a_new_javascript_realm(
-        Bindings::main_thread_vm(),
-        agent_cluster_cross_origin_isolation_mode,
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            // NB: A container whose content navigable's document comes back from another process keeps the WindowProxy
-            //     scripts hold for it.
-            auto window_proxy = existing_window_proxy ? GC::Ref { *existing_window_proxy } : WindowProxy::create(realm);
-            browsing_context->set_window_proxy(window_proxy);
-
-            // - For the global object, create a new Window object.
-            window = Window::create();
-            return Bindings::create_global_object_wrapper(realm, GC::Ref { *window });
-        },
-        [&](JS::Realm&) -> GC::Ref<JS::Object> {
-            // - For the global this binding, use browsingContext's WindowProxy object.
-            return browsing_context->window_proxy()->object();
-        });
-
-    auto& realm = *realm_execution_context->realm();
+    // NB: A container whose content navigable's document comes back from another process keeps the WindowProxy scripts
+    //     hold for it. Otherwise, creating the realm creates the browsing context's WindowProxy in it.
+    if (existing_window_proxy)
+        browsing_context->set_window_proxy(*existing_window_proxy);
+    // - For the global object, create a new Window object.
+    auto window = Window::create();
+    // - For the global this binding, use browsingContext's WindowProxy object.
+    auto realm_execution_context = Bindings::create_a_new_javascript_realm(agent_cluster_cross_origin_isolation_mode, window, browsing_context);
 
     // 11. Let topLevelCreationURL be the return value of running these steps:
     auto top_level_creation_url = [&] {
@@ -148,8 +151,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
             return relevant_settings_object(*embedder).top_level_creation_url.value();
 
         // 2. If creator is non-null, then return creator's relevant settings object's top-level creation URL.
-        if (creator)
-            return creator->relevant_settings_object().top_level_creation_url.value();
+        // AD-HOC: A popup does not take its creator's top-level creation URL: https://github.com/whatwg/html/pull/13110
 
         // 3. Return about:blank.
         return URL::about_blank();
@@ -174,12 +176,20 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
         || (creator && origin.is_same_origin(*creator_origin) && as<WindowEnvironmentSettingsObject>(creator->relevant_settings_object()).agent_cluster_is_origin_keyed());
     as<WindowEnvironmentSettingsObject>(relevant_settings_object(*window)).set_agent_cluster_is_origin_keyed(agent_cluster_is_origin_keyed);
 
+    // https://w3c.github.io/ServiceWorker/#control-and-use-window-client
+    // When a window client is created in the process of a browsing context creation:
+    // If the browsing context's initial active document's origin is an opaque origin, the window client's active
+    // service worker is set to null. Otherwise, it is set to the creator document's service worker client's active
+    // service worker.
+    if (creator && !origin.is_opaque())
+        relevant_settings_object(*window).active_service_worker = creator->relevant_settings_object().active_service_worker;
+
     // 14. Let loadTimingInfo be a new document load timing info with its navigation start time set to the result of calling
     //     coarsen time with unsafeContextCreationTime and the new environment settings object's cross-origin isolated capability.
     auto load_timing_info = DOM::DocumentLoadTimingInfo();
     load_timing_info.navigation_start_time = HighResolutionTime::coarsen_time(
         unsafe_context_creation_time,
-        as<WindowEnvironmentSettingsObject>(Bindings::principal_host_defined_environment_settings_object(realm)).cross_origin_isolated_capability());
+        as<WindowEnvironmentSettingsObject>(relevant_settings_object(*window)).cross_origin_isolated_capability());
 
     // 15. Let document be a new Document, with:
     auto document = HTML::HTMLDocument::create(page, *window);
@@ -187,7 +197,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     // Non-standard
     window->set_associated_document(*document);
     document->set_window(*window);
-    document->set_id(document_id.has_value() ? *document_id : page->client().allocate_cross_process_id());
+    document->set_id(new_document_id);
 
     // type: "html"
     document->set_document_type(DOM::Document::Type::HTML);
@@ -259,6 +269,9 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     // 20. Assert: document's URL and document's relevant settings object's creation URL are about:blank.
     VERIFY(document->url() == URL::about_blank());
     VERIFY(document->relevant_settings_object().creation_url == URL::about_blank());
+
+    // AD-HOC: A document of a WebExtension's origin gets the extension's API before any script of it runs.
+    WebExtensions::document_was_created(*document);
 
     // 21. Mark document as ready for post-load tasks.
     document->set_ready_for_post_load_tasks(true);
@@ -417,32 +430,15 @@ HTML::WindowProxy const* BrowsingContext::window_proxy() const
     return m_window_proxy.ptr();
 }
 
-HTML::WindowProxy* BrowsingContext::window_proxy_for(Bindings::WrapperWorld& wrapper_world, JS::Realm& realm)
+HTML::WindowProxy* BrowsingContext::window_proxy_for(Bindings::WrapperWorld& wrapper_world)
 {
-    if (wrapper_world.is_main_world()) {
-        VERIFY(m_window_proxy);
-        return window_proxy();
-    }
-
-    auto& cache = m_window_proxies.cache_for(wrapper_world);
-    if (auto proxy = cache.get(wrapper_world))
-        return proxy.ptr();
-
-    auto proxy = WindowProxy::create(realm);
-    if (auto window = active_window())
-        proxy->set_window(*window);
-    cache.set(wrapper_world, proxy);
-    return proxy.ptr();
+    VERIFY(m_window_proxy);
+    return &m_window_proxy->window_proxy_for(wrapper_world);
 }
 
 void BrowsingContext::set_active_window(GC::Ref<HTML::Window> window)
 {
     m_window_proxy->set_window(window);
-    m_window_proxies.for_each([&](auto& cache) {
-        cache.for_each([&](auto& proxy) {
-            proxy.set_window(window);
-        });
-    });
 }
 
 void BrowsingContext::set_window_proxy(GC::Ptr<WindowProxy> window_proxy)
@@ -488,10 +484,8 @@ SandboxingFlagSet determine_the_creation_sandboxing_flags(BrowsingContext const&
         sandboxing_flags |= browsing_context.popup_sandboxing_flag_set();
     } else {
         // - If embedder is an element, then: the flags set on embedder's iframe sandboxing flag set.
-        if (is<HTMLIFrameElement>(embedder.ptr())) {
-            auto const& iframe_element = static_cast<HTMLIFrameElement const&>(*embedder);
-            sandboxing_flags |= iframe_element.iframe_sandboxing_flag_set();
-        }
+        if (auto const* iframe = as_if<HTMLIFrameElement>(*embedder))
+            sandboxing_flags |= iframe_sandboxing_flag_set(*iframe);
 
         // - If embedder is an element, then: the flags set on embedder's node document's active sandboxing flag set.
         sandboxing_flags |= embedder->document().active_sandboxing_flag_set();

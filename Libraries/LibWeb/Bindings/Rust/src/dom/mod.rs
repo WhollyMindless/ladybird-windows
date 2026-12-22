@@ -13,11 +13,15 @@ pub(crate) mod abort_signal;
 #[cfg(not(test))]
 pub(crate) mod abstract_range;
 #[cfg(not(test))]
+pub(crate) mod adopted_style_sheets;
+#[cfg(not(test))]
 pub(crate) mod attr;
 #[cfg(not(test))]
 pub(crate) mod caret_position;
 #[cfg(not(test))]
 pub(crate) mod character_data;
+#[cfg(not(test))]
+pub(crate) mod collection;
 #[cfg(not(test))]
 pub(crate) mod comment;
 #[cfg(not(test))]
@@ -26,6 +30,8 @@ pub(crate) mod custom_event;
 pub(crate) mod document;
 #[cfg(not(test))]
 pub(crate) mod document_fragment;
+#[cfg(not(test))]
+pub(crate) mod document_loading;
 #[cfg(not(test))]
 pub(crate) mod document_or_shadow_root;
 #[cfg(not(test))]
@@ -36,9 +42,18 @@ pub(crate) mod dom_implementation;
 pub(crate) mod dom_token_list;
 #[cfg(not(test))]
 pub(crate) mod element;
+#[cfg(not(test))]
 pub(crate) mod event;
 #[cfg(not(test))]
+pub(crate) mod event_handler_processing;
+#[cfg(not(test))]
+pub(crate) mod event_handlers;
+#[cfg(not(test))]
+pub(crate) mod event_listener_invocation;
+#[cfg(not(test))]
 pub(crate) mod event_target;
+#[cfg(not(test))]
+pub(crate) mod fragment_directive;
 #[cfg(not(test))]
 pub(crate) mod html_collection;
 #[cfg(not(test))]

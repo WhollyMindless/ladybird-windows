@@ -17,6 +17,7 @@
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
@@ -41,8 +42,8 @@ static constexpr auto cache_eviction_timeout = AK::Duration::from_seconds(10);
 
 static constexpr size_t site_cache_key_size = 32;
 
-RequestServerInstance::RequestServerInstance(NonnullRefPtr<BrowsingSession> session, Optional<Utf16String> site, ByteString cache_path)
-    : m_session(move(session))
+RequestServerInstance::RequestServerInstance(BrowsingSession& session, Optional<Utf16String> site, ByteString cache_path)
+    : m_session(session.make_weak_ptr())
     , m_site(move(site))
     , m_cache_path(move(cache_path))
 {
@@ -50,10 +51,22 @@ RequestServerInstance::RequestServerInstance(NonnullRefPtr<BrowsingSession> sess
 
 RequestServerInstance::~RequestServerInstance() = default;
 
+bool RequestServerInstance::navigation_client_matches(int client_id, Optional<u64> performance_owner, Optional<NavigationFrame> frame) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() && client->performance_owner == performance_owner && client->frame == frame;
+}
+
 bool RequestServerInstance::navigation_client_may_use_cookies_under(int client_id, Utf16String const& top_level_site) const
 {
     auto client = m_navigation_clients.get(client_id);
     return client.has_value() && client->top_level_site == top_level_site;
+}
+
+Optional<NavigationFrame> RequestServerInstance::navigation_client_frame(int client_id) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() ? client->frame : Optional<NavigationFrame> {};
 }
 
 Optional<u64> RequestServerInstance::navigation_client_performance_owner(int client_id) const
@@ -93,7 +106,9 @@ ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::instance_for
         return browser_instance(session);
 
     for (auto& instance : m_instances) {
-        if (instance->m_session.ptr() == &session && instance->site() == top_level_site)
+        if (instance->m_session.ptr() != &session)
+            continue;
+        if (instance->site() == top_level_site || any_of(instance->m_fallback_client_sites, [&](auto const& client) { return client.value == top_level_site; }))
             return instance;
     }
 
@@ -148,7 +163,7 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
 {
     // Private sessions keep nothing on disk. Every RequestServer of a session would open the same cache otherwise.
     // A site's responses only pass through the RequestServer with no site on their way to the site's own.
-    auto is_private = instance.session().is_private();
+    auto is_private = instance.session()->is_private();
     auto keeps_disk_cache = is_private == IsPrivate::No && (instance.site().has_value() || !uses_site_request_servers());
     auto disk_cache_mode = keeps_disk_cache ? Application::request_server_options().http_disk_cache_mode : HTTPDiskCacheMode::Disabled;
     auto control_client = TRY(launch_request_server_process(instance.cache_path(), instance.site(), is_private, disk_cache_mode));
@@ -170,21 +185,23 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         auto instance = weak_instance.strong_ref();
         if (!instance || !instance->has_client(client_id))
             return true;
-        return instance->session().hsts_store->is_known_hsts_host(host);
+        return instance->session()->hsts_store->is_known_hsts_host(host);
     };
     control_client->on_rejected_certificate = [weak_instance](ByteString const& host, u16 port, ByteString const& fingerprint, Requests::CertificateError errors, ByteString const& details) {
         if (auto instance = weak_instance.strong_ref())
-            the().did_reject_certificate(instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
+            the().did_reject_certificate(*instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
     };
     Application::the().configure_request_server_control_client(*control_client);
 
-    for (auto const& exception : instance.session().trusted_certificates)
+    for (auto const& exception : instance.session()->trusted_certificates)
         control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
 
     instance.m_control_client = move(control_client);
-    instance.m_ui_client = nullptr;
+    // NB: The client that is replaced may not have heard yet that its process went away.
+    if (auto old_ui_client = move(instance.m_ui_client))
+        old_ui_client->fail_host_lookups();
 
-    auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
+    auto connection = TRY(connect_new_client(instance, *instance.session(), RequestServer::SiteBinding::Unrestricted));
     auto transport = TRY(connection.handle.create_transport());
     auto ui_client = make_ref_counted<Requests::RequestClient>(move(transport));
     instance.m_ui_client = move(ui_client);
@@ -192,7 +209,7 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     return {};
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding)
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding, Optional<Utf16String> const& top_level_site)
 {
     auto is_private = session.is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
 
@@ -209,6 +226,8 @@ ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(
         Application::the().did_connect_request_server_client(client_id, session, site_binding);
         if (site_binding != RequestServer::SiteBinding::Unrestricted) {
             instance.m_client_ids.set(client_id);
+            if (uses_site_request_servers() && !instance.site().has_value() && top_level_site.has_value())
+                instance.m_fallback_client_sites.set(client_id, *top_level_site);
             instance.m_idle_timer = nullptr;
         }
         return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
@@ -216,15 +235,16 @@ ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(
     return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner)
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
 {
     auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
-    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
+    auto top_level_site = sites.map([](auto const& sites) { return sites.top_level_site; });
+    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, top_level_site));
     // NB: The UI process builds the network isolation keys and same-site contexts of its navigation requests itself, so
     //     its navigation clients get every grant.
     if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site, true, true))
         return Error::from_string_literal("Failed to bind a navigation client to its sites");
-    instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner });
+    instance->m_navigation_clients.set(connection.client_id, { move(top_level_site), performance_owner, frame });
     return connection;
 }
 
@@ -242,6 +262,7 @@ void RequestServerManager::client_disconnected(RequestServerInstance& instance, 
 {
     Application::the().did_disconnect_request_server_client(client_id);
     instance.m_client_ids.remove(client_id);
+    instance.m_fallback_client_sites.remove(client_id);
     instance.m_navigation_clients.remove(client_id);
     auto retires_without_delay = instance.m_client_ids_retiring_without_delay.remove(client_id);
 
@@ -265,8 +286,14 @@ void RequestServerManager::did_lose_process(RequestServerInstance& instance)
     if (Core::EventLoop::current().was_exit_requested())
         return;
 
+    // Keep the session alive across callbacks while replacing the process.
+    auto session = instance.m_session.strong_ref();
+    if (!session)
+        return;
+
     // The process took every client with it; nothing will report their disconnection.
     auto lost_client_ids = move(instance.m_client_ids);
+    instance.m_fallback_client_sites.clear();
     for (auto client_id : lost_client_ids)
         Application::the().did_disconnect_request_server_client(client_id);
     if (instance.m_ui_client)
@@ -300,11 +327,29 @@ void RequestServerManager::did_lose_process(RequestServerInstance& instance)
 void RequestServerManager::retire(RequestServerInstance& instance)
 {
     instance.m_retired = true;
-    // The process exits once its last client is gone; dropping the control connection and the UI client sees to that.
+    // A navigation may still hold the instance. Ignore late control messages and idle timeouts.
+    instance.revoke_weak_ptrs();
     m_instances.remove_first_matching([&](auto const& candidate) { return candidate.ptr() == &instance; });
 
-    if (m_dormant_site_caches.has_value() && instance.site().has_value() && instance.session().is_private() == IsPrivate::No && !is_live_cache_path(instance.cache_path()))
+    if (m_dormant_site_caches.has_value() && instance.site().has_value() && instance.session()->is_private() == IsPrivate::No && !is_live_cache_path(instance.cache_path()))
         m_dormant_site_caches->set(instance.cache_path(), { .last_use = UnixDateTime::now(), .size = instance.m_disk_cache_size });
+
+    // Reject outstanding control requests even if a navigation still holds the retired instance.
+    instance.control_client().shutdown();
+}
+
+void RequestServerManager::retire_session(BrowsingSession& session)
+{
+    // The session can end before the last client disconnects, including on the server with no site.
+    for (auto& instance : Vector { m_instances }) {
+        if (instance->session() != &session)
+            continue;
+        retire(*instance);
+        for (auto client_id : instance->m_client_ids)
+            Application::the().did_disconnect_request_server_client(client_id);
+        if (instance->m_ui_client)
+            Application::the().did_disconnect_request_server_client(instance->m_ui_client->request_server_client_id());
+    }
 }
 
 void RequestServerManager::retire_idle_instances()
@@ -366,7 +411,7 @@ void RequestServerManager::trust_certificate(BrowsingSession& session, BrowsingS
     });
 
     for (auto& instance : m_instances) {
-        if (&instance->session() == &session)
+        if (instance->session() == &session)
             (void)send_sync_to_helper<Messages::RequestServerControl::TrustCertificate>(instance->control_client(), certificate.host, certificate.port, certificate.fingerprint, certificate.errors, certificate.error_details);
     }
 
@@ -380,6 +425,15 @@ void RequestServerManager::disk_cache_settings_changed()
         instance->control_client().async_set_disk_cache_settings(settings);
 
     evict_least_recently_used_cache_entries_if_needed();
+}
+
+void RequestServerManager::web_request_interception_changed()
+{
+    for (auto& instance : m_instances) {
+        auto events = ExtensionWebRequests::observed_events(instance->session()->is_private());
+        // Requests arrive on other connections, so the filter must be in place before the Hub answers the extension.
+        (void)send_sync_to_helper<Messages::RequestServerControl::SetWebRequestInterception>(instance->control_client(), events.before_request, events.before_send_headers, events.headers_received, events.finished, events.request_body_url_patterns, events.observed_url_patterns);
+    }
 }
 
 void RequestServerManager::dns_settings_changed()
@@ -406,10 +460,24 @@ ByteBuffer RequestServerManager::load_or_create_site_cache_key() const
 {
     auto path = LexicalPath::join(Application::request_server_options().cache_path, "RequestServer"sv, "SiteCacheKey"sv);
 
-    if (auto file = Core::File::open(path.string(), Core::File::OpenMode::Read); !file.is_error()) {
-        if (auto key = file.value()->read_until_eof(); !key.is_error() && key.value().size() == site_cache_key_size)
-            return key.release_value();
-    }
+    // NB: Only a regular file of the key's size is read, so a link or a special file such as a FIFO is never followed or
+    //     waited on.
+    auto read_key = [&]() -> ErrorOr<ByteBuffer> {
+        auto mode = Core::File::OpenMode::Read | Core::File::OpenMode::NoFollow;
+#if !defined(AK_OS_WINDOWS)
+        // NB: Opening a FIFO for reading waits for a writer unless the open is non-blocking.
+        mode |= Core::File::OpenMode::Nonblocking;
+#endif
+        auto file = TRY(Core::File::open(path.string(), mode));
+        auto stat = TRY(file->stat());
+        if (!S_ISREG(stat.st_mode) || static_cast<u64>(stat.st_size) != site_cache_key_size)
+            return Error::from_errno(EINVAL);
+        auto key = TRY(ByteBuffer::create_uninitialized(site_cache_key_size));
+        TRY(file->read_until_filled(key.bytes()));
+        return key;
+    };
+    if (auto key = read_key(); !key.is_error())
+        return key.release_value();
 
     // Nothing can find the caches of sites that were named with another key.
     (void)FileSystem::remove(sites_directory(), FileSystem::RecursionMode::Allowed);
@@ -419,7 +487,9 @@ ByteBuffer RequestServerManager::load_or_create_site_cache_key() const
 
     auto store_key = [&]() -> ErrorOr<void> {
         TRY(Core::Directory::create(path.parent(), Core::Directory::CreateDirectories::Yes));
-        auto file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Write, 0600));
+        // NB: The old key file is unlinked and a new one created, so that a link left in its place is never written through.
+        (void)FileSystem::remove(path.string(), FileSystem::RecursionMode::Disallowed);
+        auto file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew, 0600));
         return file->write_until_depleted(key.bytes());
     };
     if (auto result = store_key(); result.is_error())
@@ -432,7 +502,7 @@ ByteBuffer RequestServerManager::load_or_create_site_cache_key() const
 bool RequestServerManager::is_live_cache_path(ByteString const& path) const
 {
     return any_of(m_instances, [&](auto const& instance) {
-        return instance->session().is_private() == IsPrivate::No && instance->cache_path() == path;
+        return instance->session()->is_private() == IsPrivate::No && instance->cache_path() == path;
     });
 }
 
@@ -448,28 +518,55 @@ Vector<ByteString> RequestServerManager::dormant_site_cache_paths()
     return paths;
 }
 
-static void for_each_file_under(ByteString const& directory, Function<void(ByteString const&, struct stat const&)> const& callback)
+// NB: A RequestServer can plant links in its cache directory, so they are neither followed nor counted.
+static void for_each_file_under(ByteString const& directory, Function<void(struct stat const&)> const& callback)
 {
+#ifdef AK_OS_WINDOWS
+    // FIXME: Walk with directory handles, so that an entry swapped for a reparse point mid-walk is not followed.
+    if (FileSystem::is_link(directory))
+        return;
     Core::DirIterator iterator(directory, Core::DirIterator::SkipParentAndBaseDir);
     while (iterator.has_next()) {
         auto path = iterator.next_full_path();
+        if (FileSystem::is_link(path))
+            continue;
         auto stat = Core::File::stat(path);
         if (stat.is_error())
             continue;
         if (S_ISDIR(stat.value().st_mode))
             for_each_file_under(path, callback);
-        else
-            callback(path, stat.value());
+        else if (S_ISREG(stat.value().st_mode))
+            callback(stat.value());
     }
+#else
+    // NB: The totals are kept and used again without another walk, so one entry that cannot be read must not cut them
+    //     short.
+    FileSystem::EntryCallback visit = [&](int, StringView, struct stat const& stat) -> ErrorOr<void> {
+        if (S_ISREG(stat.st_mode))
+            callback(stat);
+        return {};
+    };
+    (void)FileSystem::for_each_entry_without_following_links(directory, visit, FileSystem::UnreadableEntries::Skip);
+#endif
 }
 
 static UnixDateTime last_use_of_site_cache(ByteString const& path)
 {
     UnixDateTime last_use;
-    for_each_file_under(path, [&](auto const&, struct stat const& stat) {
+    for_each_file_under(path, [&](struct stat const& stat) {
         last_use = max(last_use, UnixDateTime::from_seconds_since_epoch(stat.st_mtime));
     });
     return last_use;
+}
+
+RequestServerManager::DormantSiteCache RequestServerManager::measure_site_cache(ByteString const& path)
+{
+    DormantSiteCache cache;
+    for_each_file_under(path, [&](struct stat const& stat) {
+        cache.last_use = max(cache.last_use, UnixDateTime::from_seconds_since_epoch(stat.st_mtime));
+        cache.size += stat.st_size;
+    });
+    return cache;
 }
 
 NonnullRefPtr<Core::Promise<Requests::CacheSizes>> RequestServerManager::estimate_cache_size_accessed_since(UnixDateTime since)
@@ -482,7 +579,7 @@ NonnullRefPtr<Core::Promise<Requests::CacheSizes>> RequestServerManager::estimat
     auto estimation = adopt_ref(*new Estimation);
 
     for (auto const& path : dormant_site_cache_paths()) {
-        for_each_file_under(path, [&](auto const&, struct stat const& stat) {
+        for_each_file_under(path, [&](struct stat const& stat) {
             estimation->sizes.total += stat.st_size;
             if (UnixDateTime::from_seconds_since_epoch(stat.st_mtime) >= since)
                 estimation->sizes.since_requested_time += stat.st_size;
@@ -537,18 +634,36 @@ NonnullRefPtr<Core::Promise<Empty>> RequestServerManager::clear_cache(UnixDateTi
     return clearing->promise;
 }
 
+void RequestServerManager::clear_cache_of_site(Utf16String const& site)
+{
+    // FIXME: Without site RequestServers, the responses of all sites share one cache, which cannot tell them apart.
+    if (!uses_site_request_servers())
+        return;
+
+    auto path = cache_path_for_site(site);
+    if (!is_live_cache_path(path)) {
+        auto result = FileSystem::remove(path, FileSystem::RecursionMode::Allowed);
+        if (!m_dormant_site_caches.has_value())
+            return;
+        // NB: What could not be removed still counts against the size limit.
+        if (result.is_error() && FileSystem::exists(path))
+            m_dormant_site_caches->set(path, measure_site_cache(path));
+        else
+            m_dormant_site_caches->remove(path);
+        return;
+    }
+    for (auto& instance : m_instances) {
+        if (instance->cache_path() == path)
+            (void)instance->control_client().clear_cache(UnixDateTime::earliest());
+    }
+}
+
 HashMap<ByteString, RequestServerManager::DormantSiteCache>& RequestServerManager::dormant_site_caches()
 {
     if (!m_dormant_site_caches.has_value()) {
         HashMap<ByteString, DormantSiteCache> caches;
-        for (auto const& path : dormant_site_cache_paths()) {
-            DormantSiteCache cache;
-            for_each_file_under(path, [&](auto const&, struct stat const& stat) {
-                cache.last_use = max(cache.last_use, UnixDateTime::from_seconds_since_epoch(stat.st_mtime));
-                cache.size += stat.st_size;
-            });
-            caches.set(path, cache);
-        }
+        for (auto const& path : dormant_site_cache_paths())
+            caches.set(path, measure_site_cache(path));
         m_dormant_site_caches = move(caches);
     }
     return *m_dormant_site_caches;

@@ -153,18 +153,6 @@ pub(crate) fn release_unused_memory_of_style_layout_threads() {
 #[cfg(not(feature = "allocator"))]
 pub(crate) fn release_unused_memory_of_style_layout_threads() {}
 
-/// Has the style and layout threads of the process let go of what they keep to work faster, and give that memory
-/// back, for a process that is short of memory. Each does so between its jobs, and this does not wait for them.
-pub(crate) fn release_caches_of_style_layout_threads() {
-    if let Some(pool) = SLOT.style_layout_pool.started() {
-        pool.spawn_broadcast(|_| {
-            libgfx_rust::text_layout::clear_shaping_cache();
-            #[cfg(feature = "allocator")]
-            ak::release_unused_allocator_memory();
-        });
-    }
-}
-
 /// The style data every document's style engine shares with the others, which any thread reaches without the slot: only
 /// what it guards itself is written once it is made.
 pub(crate) fn process_style() -> &'static Arc<crate::css::style::ProcessStyle> {
@@ -238,7 +226,8 @@ fn with_states<R>(job: impl FnOnce(&mut HashMap<DocumentId, Box<DocumentEntry>>)
 struct DocumentEntry {
     state: UnsafeCell<RenderState>,
     /// The lanes of the document's presented frames (see [`super::clock`]), which a job on them takes out meanwhile.
-    lanes: Cell<Option<super::clock::LaneSlot>>,
+    /// Boxed, so that taking them out and putting them back moves a pointer rather than the slot.
+    lanes: Cell<Option<Box<super::clock::LaneSlot>>>,
     /// Whether a job runs on the state, which hands the job the only reference to it.
     job_runs_on_state: Cell<bool>,
 }
@@ -290,7 +279,7 @@ pub(super) fn with_state<R>(
 /// them again finds none.
 pub(super) fn with_lanes<R>(
     document: DocumentId,
-    job: impl FnOnce(&mut Option<super::clock::LaneSlot>) -> R,
+    job: impl FnOnce(&mut Option<Box<super::clock::LaneSlot>>) -> R,
 ) -> Option<R> {
     hold(|| {
         let lanes = with_states(|states| states.get(&document).map(|entry| std::ptr::from_ref(&entry.lanes)))?;

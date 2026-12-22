@@ -19,20 +19,12 @@ def bindings_glue_header_for_interface(interface: Interface, wrapper_interface_n
     if module in module_headers:
         return module_headers[module]
 
-    if module == "CustomElements":
-        return "LibWeb/HTML/CustomElements/BindingsGlue.h"
-
     if name in (
         "Document",
-        "Event",
         "EventTarget",
-        "NonDocumentTypeChildNode",
         "ShadowRoot",
     ):
         return "LibWeb/DOM/BindingsGlue.h"
-
-    if name == "OffscreenCanvas":
-        return "LibWeb/HTML/BindingsGlue.h"
 
     direct_headers = {
         "Element": "LibWeb/DOM/Element.h",

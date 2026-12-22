@@ -12,8 +12,8 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::async_generator::{AsyncGenerator, AsyncGeneratorState};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -21,7 +21,7 @@ use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::promise_capability::{new_promise_capability, try_or_reject};
+use crate::runtime::promise_capability::{IntrinsicPromiseCapability, try_or_reject};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -74,7 +74,7 @@ fn async_generator_validate(
 impl AsyncGeneratorPrototype {
     // 27.6.1 Properties of the AsyncGenerator Prototype Object, https://tc39.es/ecma262/#sec-properties-of-asyncgenerator-prototype
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<AsyncGeneratorPrototype> {
-        realm.create_object(vm, |_| AsyncGeneratorPrototype {
+        realm.create_prototype_object(vm, |_| AsyncGeneratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -90,7 +90,7 @@ impl AsyncGeneratorPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.next,
+            &NAMES.next,
             raw_native!(AsyncGeneratorPrototype::next),
             1,
             attr,
@@ -99,7 +99,7 @@ impl AsyncGeneratorPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.return_,
+            &NAMES.return_,
             raw_native!(AsyncGeneratorPrototype::return_),
             1,
             attr,
@@ -108,7 +108,7 @@ impl AsyncGeneratorPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.throw_,
+            &NAMES.throw_,
             raw_native!(AsyncGeneratorPrototype::throw_),
             1,
             attr,
@@ -135,8 +135,7 @@ impl AsyncGeneratorPrototype {
         let generator_this_value = vm.this_value();
 
         // 2. Let promiseCapability be ! NewPromiseCapability(%Promise%).
-        let promise_capability =
-            new_promise_capability(vm, Value::from_object(realm.intrinsics().promise_constructor(vm))).must();
+        let promise_capability = IntrinsicPromiseCapability::new(vm, realm);
 
         // 3. Let result be Completion(AsyncGeneratorValidate(generator, empty)).
         // 4. IfAbruptRejectPromise(result, promiseCapability).
@@ -155,13 +154,9 @@ impl AsyncGeneratorPrototype {
             let iterator_result = create_iterator_result_object(vm, realm, Value::UNDEFINED, true);
 
             // b. Perform ! Call(promiseCapability.[[Resolve]], undefined, « iteratorResult »).
-            call_function_object(
-                vm,
-                promise_capability.resolve(),
-                Value::UNDEFINED,
-                &[Value::from_object(iterator_result)],
-            )
-            .must();
+            promise_capability
+                .call_resolve(vm, Value::from_object(iterator_result))
+                .must();
 
             // c. Return promiseCapability.[[Promise]].
             return Ok(Value::from_object(promise_capability.promise()));
@@ -196,8 +191,7 @@ impl AsyncGeneratorPrototype {
         let generator_this_value = vm.this_value();
 
         // 2. Let promiseCapability be ! NewPromiseCapability(%Promise%).
-        let promise_capability =
-            new_promise_capability(vm, Value::from_object(realm.intrinsics().promise_constructor(vm))).must();
+        let promise_capability = IntrinsicPromiseCapability::new(vm, realm);
 
         // 3. Let result be Completion(AsyncGeneratorValidate(gen, empty)).
         // 4. IfAbruptRejectPromise(result, promiseCapability).
@@ -220,6 +214,8 @@ impl AsyncGeneratorPrototype {
         if state == AsyncGeneratorState::SuspendedStart || state == AsyncGeneratorState::Completed {
             // a. Set gen.[[AsyncGeneratorState]] to draining-queue.
             generator.set_async_generator_state(AsyncGeneratorState::DrainingQueue);
+            // NB: The body can no longer be started, so its context is never resumed.
+            generator.discard_execution_context();
 
             // b. Perform AsyncGeneratorAwaitReturn(gen).
             generator.await_return(vm);
@@ -249,8 +245,7 @@ impl AsyncGeneratorPrototype {
         let generator_this_value = vm.this_value();
 
         // 2. Let promiseCapability be ! NewPromiseCapability(%Promise%).
-        let promise_capability =
-            new_promise_capability(vm, Value::from_object(realm.intrinsics().promise_constructor(vm))).must();
+        let promise_capability = IntrinsicPromiseCapability::new(vm, realm);
 
         // 3. Let result be Completion(AsyncGeneratorValidate(generator, empty)).
         // 4. IfAbruptRejectPromise(result, promiseCapability).
@@ -267,6 +262,8 @@ impl AsyncGeneratorPrototype {
         if state == AsyncGeneratorState::SuspendedStart {
             // a. Set generator.[[AsyncGeneratorState]] to completed.
             generator.set_async_generator_state(AsyncGeneratorState::Completed);
+            // NB: The body can no longer be started, so its context is never resumed.
+            generator.discard_execution_context();
 
             // b. Set state to completed.
             state = AsyncGeneratorState::Completed;
@@ -275,7 +272,7 @@ impl AsyncGeneratorPrototype {
         // 7. If state is completed, then
         if state == AsyncGeneratorState::Completed {
             // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « exception »).
-            call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[exception]).must();
+            promise_capability.call_reject(vm, exception).must();
 
             // b. Return promiseCapability.[[Promise]].
             return Ok(Value::from_object(promise_capability.promise()));

@@ -43,11 +43,14 @@ public:
     i32 current_step() const { return m_current_session_history_step; }
     // The index in the used steps of the used step the current step resolves to.
     size_t current_used_step_index() const;
+    // The step that traversing the history by delta applies, if there is one.
+    [[nodiscard]] Optional<i32> step_at_delta(int delta) const;
+    // The step delta away from used_step, if both are used.
+    [[nodiscard]] Optional<i32> step_at_delta_from(i32 used_step, int delta) const;
     size_t current_top_level_entry_index() const;
 
     bool initialize_for_testing(Vector<Web::HTML::SessionHistoryEntryDescriptor>, Vector<i32> used_steps, size_t current_used_step_index);
     [[nodiscard]] ErrorOr<void> restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content = {});
-    Optional<i32> append_nested_history(CanonicalNavigable const& parent_navigable, CanonicalDocumentState& parent_document_state, Web::HTML::CrossProcessId child_navigable_id, NonnullRefPtr<CanonicalSessionHistoryEntry> history_entry);
     bool remove_nested_history(CanonicalNavigable const& parent_navigable, Web::HTML::CrossProcessId parent_document_state_id, Web::HTML::CrossProcessId child_navigable_id);
     void clear_the_forward_session_history();
     // Clears the forward session history, then appends entry to navigable's session history entries at the step after

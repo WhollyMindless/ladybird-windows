@@ -21,6 +21,7 @@ class WEBVIEW_API HeadlessWebView : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    static ErrorOr<NonnullOwnPtr<HeadlessWebView>> try_create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No);
     static NonnullOwnPtr<HeadlessWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No);
     enum class IsOwnedByParent : bool {
         No,
@@ -41,6 +42,8 @@ public:
             }
         }
     }
+
+    Function<void(ContextMenuRequest const&)> on_request_context_menu;
 
     void disconnect_child_crash_handlers()
     {
@@ -66,6 +69,11 @@ protected:
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const override { return content_position; }
+    virtual void did_request_context_menu(ContextMenuRequest request) override
+    {
+        if (on_request_context_menu)
+            on_request_context_menu(request);
+    }
 
     Core::AnonymousBuffer m_theme;
     Web::DevicePixelSize m_viewport_size;

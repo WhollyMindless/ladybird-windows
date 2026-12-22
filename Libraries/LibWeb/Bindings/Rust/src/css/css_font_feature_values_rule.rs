@@ -9,20 +9,18 @@
 use super::css_font_feature_values_map::CSSFontFeatureValuesMap;
 use super::css_rule::impl_rule_wrappable;
 use super::css_rule::{AnyCSSRule, CSSRule, RuleText};
+use super::font_computer::font_computer_of_sheet;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
-use core::ffi::c_void;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::FontFeatureValuesRuleKind;
 use libweb_rust::NativeRule;
 use libweb_rust::cssom::{FONT_FEATURE_VALUES_KINDS, serialize_identifier, serialize_string_value};
+use libweb_rust::fonts::families_with_font_values;
 use std::rc::Rc;
-
-unsafe extern "C" {
-    fn web_css_font_feature_values_rule_clear_caches(rule: *mut c_void);
-}
 
 /// https://infra.spec.whatwg.org/#ascii-whitespace
 fn is_ascii_whitespace(unit: u16) -> bool {
@@ -58,11 +56,15 @@ impl CSSFontFeatureValuesRule {
 
     /// Drops what the fonts of the document cached from the values of the rule.
     pub(crate) fn clear_caches(&self) {
-        // SAFETY: The cell is that of this object, which is live.
-        unsafe { web_css_font_feature_values_rule_clear_caches(self.rule.object().cell()) };
+        let vm = Vm::of_this_thread();
+        if let Some(sheet) = self.rule.object().style_sheet()
+            && let Some(font_computer) = font_computer_of_sheet(vm, sheet.native())
+        {
+            font_computer.forget_font_feature_values_of(vm, &families_with_font_values(self.rule.native_rule()));
+        }
     }
 
-    fn map(&self, cx: &CallContext, kind: FontFeatureValuesRuleKind) -> Ref<CSSFontFeatureValuesMap> {
+    fn map(&self, cx: &BrandedCallContext<'_>, kind: FontFeatureValuesRuleKind) -> Ref<CSSFontFeatureValuesMap> {
         let index = kind as usize;
         if let Some(map) = self.maps.borrow()[index] {
             return map;
@@ -98,12 +100,12 @@ impl CSSFontFeatureValuesRule {
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-fontfamily
-    pub(crate) fn font_family(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn font_family(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.serialized_font_family())
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-fontfamily
-    pub(crate) fn set_font_family(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_font_family(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         let units = value.to_utf16();
         let families = units
             .split(|unit| *unit == u16::from(b','))
@@ -125,37 +127,37 @@ impl CSSFontFeatureValuesRule {
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-annotation
-    pub(crate) fn annotation(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn annotation(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::Annotation))
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-ornaments
-    pub(crate) fn ornaments(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn ornaments(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::Ornaments))
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-stylistic
-    pub(crate) fn stylistic(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn stylistic(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::Stylistic))
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-swash
-    pub(crate) fn swash(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn swash(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::Swash))
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-charactervariant
-    pub(crate) fn character_variant(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn character_variant(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::CharacterVariant))
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-styleset
-    pub(crate) fn styleset(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn styleset(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::Styleset))
     }
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-historicalforms
-    pub(crate) fn historical_forms(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
+    pub(crate) fn historical_forms(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFeatureValuesMap>> {
         Ok(self.map(cx, FontFeatureValuesRuleKind::HistoricalForms))
     }
 

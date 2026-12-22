@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/DOM/ElementLayout.h>
 #include <LibWeb/DOM/NodeClassHeadersGenerated.h>
 
@@ -24,16 +25,15 @@ struct RustElementObjectHooks {
 
     // Whether T is a class of elements with a payload whose objects libweb_rust defines: one C++ can only construct over
     // the prefix libweb_rust made, unless it is abstract, and cannot allocate, whose cells LibGC can hold, and whose
-    // initialize(), which DOM::allocate_element() leaves out as it does for every element whose objects libweb_rust
-    // defines, is that of its layout class.
+    // initialize(), which libweb_rust leaves out for every element whose objects it defines, is that of its layout
+    // class.
     template<typename T>
     static constexpr bool is_payload_class()
     {
         using Layout = typename ElementLayout<T>::Class;
         constexpr bool is_constructible = __is_abstract(T) || GC::CellConstructionHook<T>::constructs_over_rust_made_prefix;
         constexpr bool has_allocator = requires { requires IsSame<typename T::gc_allocator_marker, T>; };
-        constexpr bool keeps_initialize = IsSame<decltype(&T::initialize), decltype(&Layout::initialize)>;
-        return element_class_has_payload<T> && is_constructible && !has_allocator && alignof(T) == alignof(Layout) && keeps_initialize;
+        return element_class_has_payload<T> && is_constructible && !has_allocator && alignof(T) == alignof(Layout);
     }
 
     static Element& element_of(Node const* node)
@@ -97,7 +97,7 @@ struct RustElementObjectHooks {
         return vtable_pointer;
     }
 
-    // The vtable pointers that libweb_rust writes into the elements of the class T, which C++ writes itself into an
+    // The vtable pointer that libweb_rust writes into the elements of the class T, which C++ writes itself into an
     // element with a payload as it constructs it.
     template<typename T>
     static RustFFI::ElementClassVtables vtables_of()
@@ -112,22 +112,15 @@ struct RustElementObjectHooks {
     static RustFFI::ElementClassVtables vtables_of_probe()
     {
         auto const& element = probe<T>();
-        RustFFI::ElementClassVtables vtables {
+        // NB: The Animations::Animatable base of an element holds only its animations, which ElementPrefix keeps in an
+        //     opaque slot.
+        static_assert(sizeof(Animations::Animatable) == sizeof(void*));
+        void const* animatable = static_cast<Animations::Animatable const*>(&element);
+        VERIFY(animatable == reinterpret_cast<u8 const*>(&element) + offsetof(RustFFI::ElementPrefix, animations));
+        return {
             .vtable = vtable_pointer_of(element, element, 0),
-            .slottable_mixin = vtable_pointer_of<SlottableMixin>(element, element, offsetof(RustFFI::ElementPrefix, slottable_mixin_vtable)),
-            .aria_mixin = vtable_pointer_of<ARIA::ARIAMixin>(element, element, offsetof(RustFFI::ElementPrefix, aria_mixin_vtable)),
-            .animatable = vtable_pointer_of<Animations::Animatable>(element, element, offsetof(RustFFI::ElementPrefix, animatable_vtable)),
-            .global_event_handlers = nullptr,
-            .form_associated_element = nullptr,
             .probe = &element,
         };
-        if constexpr (IsBaseOf<HTML::HTMLElement, T>) {
-            vtables.global_event_handlers = vtable_pointer_of<HTML::GlobalEventHandlers>(element, element, offsetof(RustFFI::HTMLElementPrefix, global_event_handlers_vtable));
-            vtables.form_associated_element = vtable_pointer_of<HTML::FormAssociatedElement>(element, element, offsetof(RustFFI::HTMLElementPrefix, form_associated_element_vtable));
-        } else if constexpr (IsBaseOf<MathML::MathMLElement, T>) {
-            vtables.global_event_handlers = vtable_pointer_of<HTML::GlobalEventHandlers>(element, element, offsetof(RustFFI::MathMLElementPrefix, global_event_handlers_vtable));
-        }
-        return vtables;
     }
 
     static RustFFI::ElementObjectHooks make()

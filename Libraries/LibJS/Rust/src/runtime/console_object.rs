@@ -14,9 +14,10 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::console_object_prototype::ConsoleObjectPrototype;
-use crate::runtime::native_function::raw_native;
+use crate::runtime::native_function::{RawNativeFunctionPointer, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
@@ -34,6 +35,9 @@ define_object_class!(ConsoleObject, extends: [Object], methods: {
     initialize: ConsoleObject::initialize,
     ..ORDINARY_OBJECT_METHODS
 });
+
+/// console.assert, which JIT code skips where its condition is truthy: it does nothing then.
+pub(crate) static ASSERT_FUNCTION: RawNativeFunctionPointer = raw_native!(ConsoleObject::assert_);
 
 fn create_console_prototype(vm: &Vm, realm: Gc<Realm>) -> Gc<ConsoleObjectPrototype> {
     ConsoleObjectPrototype::create(vm, realm)
@@ -66,12 +70,12 @@ impl ConsoleObject {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let this: &ConsoleObject = cast_ref(object);
-        let names = &vm.names;
+        let names = &NAMES;
         this.console.set(Some(Console::create(vm, realm)));
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE);
         let define =
             |name: &PropertyKey, function| object.define_native_function(vm, realm, name, function, 0, attr, None);
-        define(&names.assert, raw_native!(ConsoleObject::assert_));
+        define(&names.assert, ASSERT_FUNCTION);
         define(&names.clear, raw_native!(ConsoleObject::clear));
         define(&names.debug, raw_native!(ConsoleObject::debug));
         define(&names.error, raw_native!(ConsoleObject::error));
@@ -81,8 +85,7 @@ impl ConsoleObject {
         define(&names.trace, raw_native!(ConsoleObject::trace));
         define(&names.warn, raw_native!(ConsoleObject::warn));
         define(&names.dir, raw_native!(ConsoleObject::dir));
-        // NB: dirxml is defined with the native function of dir, so ConsoleObject::dirxml is never called.
-        define(&names.dirxml, raw_native!(ConsoleObject::dir));
+        define(&names.dirxml, raw_native!(ConsoleObject::dirxml));
         define(&names.count, raw_native!(ConsoleObject::count));
         define(&names.countReset, raw_native!(ConsoleObject::count_reset));
         define(&names.group, raw_native!(ConsoleObject::group));
@@ -160,7 +163,6 @@ impl ConsoleObject {
     }
 
     // 1.1.11 dirxml(...data) https://console.spec.whatwg.org/#dirxml
-    #[allow(dead_code, reason = "initialize() defines dirxml with dir")]
     fn dirxml(vm: &Vm) -> ThrowCompletionOr<Value> {
         console_of_current_realm(vm).dirxml(vm)
     }

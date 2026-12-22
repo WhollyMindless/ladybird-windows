@@ -8,8 +8,8 @@
 #include <Compositor/ConnectionFromClient.h>
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
-#include <LibCompositing/FontServiceClient.h>
 #include <LibCore/Process.h>
+#include <LibGfx/Font/FontDatabase.h>
 #include <LibIPC/Transport.h>
 
 namespace Compositor {
@@ -20,6 +20,10 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     : IPC::ConnectionFromClient<CompositorControlClientEndpoint, CompositorControlServerEndpoint>(*this, move(transport), 1)
     , m_compositor_state(CompositorState::create(move(skia_backend_context), scrollbars_always_shown))
 {
+    // The process ends with this connection, so the state never outlives it.
+    m_compositor_state->on_screenshot_taken = [this](Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot) {
+        async_did_take_screenshot(request_id, move(screenshot));
+    };
 }
 
 void ConnectionFromClient::die()
@@ -31,7 +35,7 @@ void ConnectionFromClient::die()
 
 void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
 {
-    MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
+    MUST(Gfx::FontDatabase::install_font_service(move(handle), move(catalog), catalog_size, generation));
 }
 
 Messages::CompositorControlServer::ConnectWebContentResponse ConnectionFromClient::connect_web_content()
@@ -57,18 +61,16 @@ void ConnectionFromClient::connect_render_clock(i32 web_content_connection_id, I
 void ConnectionFromClient::connect_video_presentation(i32 web_content_connection_id, IPC::TransportHandle handle)
 {
     if (auto connection = m_web_content_connections.get(web_content_connection_id); connection.has_value())
-        (*connection)->install_video_presentation_channel(move(handle));
+        m_compositor_state->connect_video_presentation((*connection)->web_content_client_id(), move(handle));
 }
 
-Messages::CompositorControlServer::CreatePresentationConnectionResponse ConnectionFromClient::create_presentation_connection(bool synthesizes_scroll_momentum, bool scrolls_elastically, Optional<u64> gpu_presentation_adapter_luid)
+Messages::CompositorControlServer::CreatePresentationConnectionResponse ConnectionFromClient::create_presentation_connection(bool synthesizes_scroll_momentum, bool scrolls_elastically)
 {
     auto paired_transport = MUST(IPC::Transport::create_paired());
     // NB: The capabilities come with the connection, so the first backing stores of a context bound to it match them.
     auto capabilities = RustFFI::FfiPresentationCapabilities {
         .synthesizes_scroll_momentum = synthesizes_scroll_momentum,
         .scrolls_elastically = scrolls_elastically,
-        .has_gpu_presentation_adapter = gpu_presentation_adapter_luid.has_value(),
-        .gpu_presentation_adapter_luid = gpu_presentation_adapter_luid.value_or(0),
     };
     auto connection = ConnectionFromPresentation::construct(move(paired_transport.local), m_compositor_state, capabilities);
     auto presentation_id = connection->presentation_id().value();
@@ -100,9 +102,29 @@ void ConnectionFromClient::create_context(Web::CompositorContextId context_id, O
     m_compositor_state->create_context(context_id, page_id, **connection);
 }
 
+void ConnectionFromClient::did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    m_compositor_state->did_refresh_display(display_id, refresh_time, refresh_interval);
+}
+
 void ConnectionFromClient::set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility)
 {
     m_compositor_state->set_context_visibility(context_id, visibility);
+}
+
+void ConnectionFromClient::take_screenshot(i32 web_content_connection_id, Compositing::ScreenshotRequestId request_id)
+{
+    auto connection = m_web_content_connections.get(web_content_connection_id);
+    if (!connection.has_value()) {
+        async_did_take_screenshot(request_id, {});
+        return;
+    }
+    m_compositor_state->request_screenshot(request_id, **connection);
+}
+
+void ConnectionFromClient::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    m_compositor_state->cancel_screenshot(request_id);
 }
 
 void ConnectionFromClient::crash()

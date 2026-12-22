@@ -7,7 +7,6 @@
  */
 
 #include <AK/StringBuilder.h>
-#include <LibWeb/CSS/CSSFontFaceRule.h>
 #include <LibWeb/CSS/CSSImportRule.h>
 #include <LibWeb/CSS/CSSKeyframesRule.h>
 #include <LibWeb/CSS/CSSNestedDeclarations.h>
@@ -23,7 +22,6 @@
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
-#include <LibWeb/HTML/ImageRequest.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
@@ -100,7 +98,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
     if (auto const* element = as_if<DOM::Element>(node); element && element->shadow_root())
         dump_tree(builder, *element->shadow_root());
     if (auto const* image = as_if<HTML::HTMLImageElement>(node)) {
-        if (auto const* svg_data = as_if<SVG::SVGDecodedImageData>(image->current_request().image_data().ptr())) {
+        if (auto svg_data = image->decoded_image_data(); svg_data && svg_data->is_vector()) {
             ++indent;
             for (int i = 0; i < indent; ++i)
                 builder.append("  "sv);

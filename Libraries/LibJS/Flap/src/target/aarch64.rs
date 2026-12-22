@@ -16,6 +16,7 @@ use super::emitter::{
     SimpleInstruction, SimpleOperand, emit_file_header, emit_handlers, emit_label, emit_program,
     emit_simple_instruction, integer, native, pair, quad, simple, single, vector, w, word,
 };
+use super::frame_links::FrameLinks;
 use super::ir::{
     MachineCondition as Condition, MachineFunction as Handler, MachineInstruction, MachineMemoryAddress,
     MachineOperand as Operand, MachineProgram as Program, RuntimeConstants,
@@ -114,6 +115,7 @@ pub(crate) enum MemoryAddressing {
     Base,
     UnsignedImmediate,
     UnscaledImmediate,
+    PreIndexed,
     Register,
     ShiftedRegister(AddressIndexShift),
 }
@@ -361,6 +363,7 @@ define_machine_opcodes! {
     [Multiply64] => Self::Multiply64 => [[R, R, R]] printing simple!("mul"; native(0), native(1), native(2));
     [SignedMultiplyLong32] => Self::SignedMultiplyLong32 => [[R, R, R]] printing simple!("smull"; native(0), word(1), word(2));
     [CompareRegister(IntegerWidth)] => Self::CompareRegister(width) => [[R, R]] printing simple!("cmp"; integer(0, width), integer(1, width));
+    [CompareTag] => Self::CompareTag => [[R, R]] printing simple!("cmp"; native(0), native(1), SimpleOperand::Literal("lsr #48"));
     [CompareImmediate(IntegerWidth)] => Self::CompareImmediate(width) => [[R, I]] encoding {
         immediate(1).is_some_and(|value| (0..=4095).contains(&value))
     } printing simple!("cmp"; integer(0, width), SimpleOperand::HashImmediate(1, false));
@@ -557,7 +560,7 @@ fn memory_address_is_encodable(
                     .displacement
                     .is_some_and(|offset| unsigned_memory_offset_fits(width, offset))
         }
-        MemoryAddressing::UnscaledImmediate => {
+        MemoryAddressing::UnscaledImmediate | MemoryAddressing::PreIndexed => {
             address.index.is_none()
                 && address.scale.is_none()
                 && address
@@ -763,6 +766,7 @@ fn runtime(program: &Program) -> &RuntimeConstants {
 
 const AARCH64_FRAME_SIZE: u32 = 112;
 const AARCH64_COFF_FRAME_SIZE: u32 = 128;
+const DWARF_X29: u8 = 29;
 pub(crate) const COFF_RAW_NATIVE_RETURN_SLOT: i64 = 112;
 pub(crate) const COFF_RAW_NATIVE_VARIANT_SLOT: i64 = 120;
 
@@ -820,7 +824,7 @@ fn emit_saved_register_pairs(out: &mut String, fmt: ObjectFormat, action: FrameA
         } else if saving {
             w!(out, "    .cfi_offset {first}, {}", cfi_offset(fmt, offset));
             w!(out, "    .cfi_offset {second}, {}", cfi_offset(fmt, offset + 8));
-        } else if fmt == ObjectFormat::Elf {
+        } else {
             w!(out, "    .cfi_restore {first}");
             w!(out, "    .cfi_restore {second}");
         }
@@ -844,8 +848,11 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
     emit_file_header(&mut out, "//", false);
 
     if program.profile == crate::Profile::WebAssembly {
-        // The atomic operations use the large system extensions, which the runtime checks for.
-        w!(out, ".arch_extension lse");
+        // With LSE, the atomic operations use the large system extensions, which the runtime checks for. Without it,
+        // the assembler rejects any that would.
+        if options.has_lse {
+            w!(out, ".arch_extension lse");
+        }
         return emit_program(
             out,
             program,
@@ -862,7 +869,7 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
                     |_| {},
                 )
             },
-            |out| generate_wasm_exit_point(out, object_format),
+            |out| generate_wasm_exit_point(out, program, object_format),
         );
     }
 
@@ -887,10 +894,8 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
 }
 
 fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
-    // Shared exit path: restore callee-saved registers and return.
-    // Keep this at the end of the proc so its CFI state does not affect
-    // later handler PCs. Mach-O's assembler rejects epilogue CFI directives,
-    // so only emit those for ELF.
+    // Shared exit path: restore callee-saved registers and return. Keep this at the end of the proc so its CFI state
+    // does not affect later handler PCs.
     let frame_size = frame_size_for_format(fmt);
     w!(out, ".Lexit:");
     if matches!(fmt, ObjectFormat::Coff) {
@@ -898,19 +903,19 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
     }
     emit_saved_register_pairs(out, fmt, FrameAction::Restore);
     w!(out, "    ldr d8, [sp, #96]");
-    if matches!(fmt, ObjectFormat::Elf) {
-        w!(out, "    .cfi_restore d8");
-    } else if matches!(fmt, ObjectFormat::Coff) {
+    if matches!(fmt, ObjectFormat::Coff) {
         w!(out, "    .seh_save_freg d8, 96");
+    } else {
+        w!(out, "    .cfi_restore d8");
     }
     w!(out, "    ldp x29, x30, [sp], #{frame_size}");
-    if matches!(fmt, ObjectFormat::Elf) {
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_fplr_x {frame_size}");
+        w!(out, "    .seh_endepilogue");
+    } else {
         w!(out, "    .cfi_restore x29");
         w!(out, "    .cfi_restore x30");
         w!(out, "    .cfi_def_cfa sp, 0");
-    } else if matches!(fmt, ObjectFormat::Coff) {
-        w!(out, "    .seh_save_fplr_x {frame_size}");
-        w!(out, "    .seh_endepilogue");
     }
     w!(out, "    ret");
     w!(out);
@@ -923,7 +928,10 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
 /// table (x19), hands `argument` to the first handler in `vsp` (x27), and dispatches. Handlers build the frames of
 /// WebAssembly functions below it and must restore `fp` to this frame before they `exit`. If the runtime has a spill
 /// area, the frame keeps it free above the stack pointer, for the first handler to spill to before it moves the
-/// stack pointer.
+/// stack pointer. If the runtime's frames have links, this frame has them below its frame record, and the unwind
+/// information follows them from `fp` (see frame_links.rs).
+///
+/// The interpreter's body, which runs with this frame set up, links included, starts where the entry point ends.
 fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
     let frame_size = frame_size_for_format(fmt);
     w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
@@ -955,9 +963,15 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFor
         (Some(offset), Some(slots)) => (offset + slots * 8 + 15) & !15,
         _ => 0,
     };
-    if spill_area != 0 {
-        emit_add_imm(out, "sp", "sp", -spill_area);
+    let frame_links = FrameLinks::of(runtime(program), fmt);
+    let frame_links_size = frame_links.map_or(0, FrameLinks::size);
+    emit_add_imm(out, "sp", "sp", -(spill_area + frame_links_size));
+    if let Some(links) = frame_links {
+        emit_str64(out, "x29", "x29", links.saved_frame_pointer);
+        emit_str64(out, "xzr", "x29", links.return_address);
+        w!(out, "{}", links.canonical_frame_address(DWARF_X29, frame_size));
     }
+    w!(out, ".Lbody:");
     w!(out, "    mov x21, x0              // ip");
     w!(out, "    mov x27, x1              // vsp = argument");
     emit_symbol_addr(out, "x19", "asm_dispatch_table", fmt);
@@ -966,28 +980,32 @@ fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFor
     w!(out);
 }
 
-fn generate_wasm_exit_point(out: &mut String, fmt: ObjectFormat) {
+fn generate_wasm_exit_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
     let frame_size = frame_size_for_format(fmt);
     w!(out, ".Lexit:");
     if matches!(fmt, ObjectFormat::Coff) {
         w!(out, "    .seh_startepilogue");
     }
+    if FrameLinks::of(runtime(program), fmt).is_some() {
+        // The frame gives up its links here, so its address comes from `fp`, which handlers have restored to it.
+        w!(out, "    .cfi_def_cfa x29, {frame_size}");
+    }
     w!(out, "    mov sp, x29");
     emit_saved_register_pairs(out, fmt, FrameAction::Restore);
     w!(out, "    ldr d8, [sp, #96]");
-    if matches!(fmt, ObjectFormat::Elf) {
-        w!(out, "    .cfi_restore d8");
-    } else if matches!(fmt, ObjectFormat::Coff) {
+    if matches!(fmt, ObjectFormat::Coff) {
         w!(out, "    .seh_save_freg d8, 96");
+    } else {
+        w!(out, "    .cfi_restore d8");
     }
     w!(out, "    ldp x29, x30, [sp], #{frame_size}");
-    if matches!(fmt, ObjectFormat::Elf) {
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_fplr_x {frame_size}");
+        w!(out, "    .seh_endepilogue");
+    } else {
         w!(out, "    .cfi_restore x29");
         w!(out, "    .cfi_restore x30");
         w!(out, "    .cfi_def_cfa sp, 0");
-    } else if matches!(fmt, ObjectFormat::Coff) {
-        w!(out, "    .seh_save_fplr_x {frame_size}");
-        w!(out, "    .seh_endepilogue");
     }
     w!(out, "    ret");
     w!(out);
@@ -1001,7 +1019,7 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Pinned: x19(dispatch), x20(vm), x21(ip), x26(pb), x27(values), x28(exec_ctx)
     // x21 = ip (instruction pointer = pb + pc), the primary dispatch register.
     // x25 is only used when DSL code writes to pc directly (rare).
-    // x22 = INT32_TAG, x23 = BOOLEAN_TAG, x24 = heap region base.
+    // x22 = INT32_TAG, x23 = primitive storage cage mask, x24 = heap region base.
     // d8 is pinned to hold CANON_NAN_BITS (callee-saved FP register).
     let frame_size = frame_size_for_format(fmt);
     w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
@@ -1061,13 +1079,11 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Used by canonicalize_nan to avoid materializing the constant each time.
     emit_mov_imm(out, registers::X9, canon_nan);
     w!(out, "    fmov d8, x9              // d8 = CANON_NAN_BITS");
-    // Pin frequently-compared tag constants in callee-saved registers.
-    let int32_tag = runtime[KnownLayoutConstant::Int32Tag];
-    let boolean_tag = runtime[KnownLayoutConstant::BooleanTag];
-    emit_mov_imm(out, registers::X22, int32_tag);
+    emit_mov_imm(out, registers::X22, runtime[KnownLayoutConstant::Int32Tag]);
     w!(out, "    // x22 = INT32_TAG");
-    emit_mov_imm(out, registers::X23, boolean_tag);
-    w!(out, "    // x23 = BOOLEAN_TAG");
+    // The mask is fixed before interpreter entry. Keep it across calls for typed array and feedback accesses.
+    emit_symbol_addr(out, "x23", "asm_cage_offset_mask", fmt);
+    w!(out, "    ldr x23, [x23]");
     w!(out, "    // x24 = heap region base");
 
     // Dispatch to first instruction (x21 = pb + entry_point)
@@ -1160,11 +1176,16 @@ fn format_machine_memory_address(address: &MachineMemoryAddress, addressing: Mem
             };
             format!("[{}]", address.base)
         }
-        MemoryAddressing::UnsignedImmediate | MemoryAddressing::UnscaledImmediate => {
+        MemoryAddressing::UnsignedImmediate | MemoryAddressing::UnscaledImmediate | MemoryAddressing::PreIndexed => {
             let (None, None, Some(offset)) = (address.index, address.scale, address.displacement) else {
                 unreachable!("finalized AArch64 immediate address has invalid components")
             };
-            format!("[{}, #{offset}]", address.base)
+            let writeback = if addressing == MemoryAddressing::PreIndexed {
+                "!"
+            } else {
+                ""
+            };
+            format!("[{}, #{offset}]{writeback}", address.base)
         }
         MemoryAddressing::Register => {
             let (Some(index), None, None) = (address.index, address.scale, address.displacement) else {
@@ -1225,6 +1246,20 @@ fn emit_str32(out: &mut String, src: &str, base: &str, offset: i64) {
     if offset == 0 {
         w!(out, "    str {src}, [{base}]");
     } else if unsigned_memory_offset_fits(MemoryWidth::Word, offset) {
+        w!(out, "    str {src}, [{base}, #{offset}]");
+    } else if (-256..=255).contains(&offset) {
+        w!(out, "    stur {src}, [{base}, #{offset}]");
+    } else {
+        emit_mov_imm(out, registers::X9, offset);
+        w!(out, "    str {src}, [{base}, x9]");
+    }
+}
+
+/// Emit a str (64-bit) to [base + offset].
+fn emit_str64(out: &mut String, src: &str, base: &str, offset: i64) {
+    if offset == 0 {
+        w!(out, "    str {src}, [{base}]");
+    } else if unsigned_memory_offset_fits(MemoryWidth::DoubleWord, offset) {
         w!(out, "    str {src}, [{base}, #{offset}]");
     } else if (-256..=255).contains(&offset) {
         w!(out, "    stur {src}, [{base}, #{offset}]");
@@ -1434,6 +1469,7 @@ mod tests {
             has_jscvt: false,
             has_lzcnt: false,
             has_bmi1: false,
+            has_lse: false,
             enable_assertions: false,
             profiling: false,
             profile: crate::Profile::JavaScript,
@@ -1572,6 +1608,24 @@ mod tests {
         assert!(is_logical_immediate(IntegerWidth::U64, 0xffff));
         assert!(!is_logical_immediate(IntegerWidth::U64, 0));
         assert!(!is_logical_immediate(IntegerWidth::U64, u64::MAX));
+    }
+
+    #[test]
+    fn advances_the_instruction_pointer_in_the_opcode_load_when_the_size_fits() {
+        let dispatch = |size| {
+            let mut program = coff_program(vec![SourceInstruction {
+                opcode: opcode(Operation::Control(
+                    crate::target::description::ControlOperation::DispatchNext,
+                )),
+                operands: vec![],
+            }]);
+            program.handlers[0].size = Some(size);
+            generate(&program)
+        };
+        assert!(dispatch(255).contains("    ldrb w9, [x21, #255]!"));
+        let large = dispatch(256);
+        assert!(large.contains("    add x21, x21, #256"));
+        assert!(!large.contains("    ldrb w9, [x21, #256]!"));
     }
 
     #[test]

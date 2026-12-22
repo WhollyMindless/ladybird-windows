@@ -25,9 +25,9 @@ SelectedFile::SelectedFile(Utf16String name, IPC::File file, Optional<i64> last_
 {
 }
 
-Optional<i64> SelectedFile::last_modified_time_of_file(int fd)
+Optional<i64> SelectedFile::last_modified_time_of_file(Core::Handle const& file)
 {
-    auto status = Core::File::fstat(fd);
+    auto status = Core::File::fstat(file);
     if (status.is_error())
         return {};
 #if defined(AK_OS_MACOS)
@@ -68,10 +68,16 @@ SelectedFile& SelectedFile::operator=(SelectedFile const& other)
     return *this;
 }
 
-ByteBuffer SelectedFile::take_contents()
+ErrorOr<ByteBuffer> SelectedFile::take_contents()
 {
-    VERIFY(m_file_or_contents.has<ByteBuffer>());
-    return move(m_file_or_contents.get<ByteBuffer>());
+    return m_file_or_contents.visit(
+        [&](ByteBuffer& contents) -> ErrorOr<ByteBuffer> {
+            return move(contents);
+        },
+        [&](IPC::File& contents) -> ErrorOr<ByteBuffer> {
+            auto file = TRY(Core::File::adopt_handle(contents.take_handle(), Core::File::OpenMode::Read));
+            return file->read_until_eof();
+        });
 }
 
 }
@@ -92,14 +98,8 @@ ErrorOr<Web::HTML::SelectedFile> IPC::decode(Decoder& decoder)
     auto file_or_contents = TRY((decoder.decode<Variant<IPC::File, ByteBuffer>>()));
     auto last_modified = TRY(decoder.decode<Optional<i64>>());
 
-    ByteBuffer contents;
-
-    if (file_or_contents.has<IPC::File>()) {
-        auto file = TRY(Core::File::adopt_handle(file_or_contents.get<IPC::File>().take_handle(), Core::File::OpenMode::Read));
-        contents = TRY(file->read_until_eof());
-    } else {
-        contents = move(file_or_contents.get<ByteBuffer>());
-    }
-
-    return Web::HTML::SelectedFile { move(name), move(contents), last_modified };
+    // The Hub can forward the file to WebContent using the same handle.
+    return file_or_contents.visit([&](auto& data) {
+        return Web::HTML::SelectedFile { move(name), move(data), last_modified };
+    });
 }

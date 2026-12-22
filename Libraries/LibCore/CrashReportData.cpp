@@ -75,13 +75,19 @@ Assertion sanitize_assertion(AK::AssertionFailureKind kind, char const* message)
     Assertion assertion;
     switch (kind) {
     case AK::AssertionFailureKind::Verification:
-        assertion.kind = 1;
+        assertion.kind = FailureKind::Verification;
         break;
     case AK::AssertionFailureKind::Assertion:
-        assertion.kind = 2;
+        assertion.kind = FailureKind::Assertion;
         break;
     case AK::AssertionFailureKind::RustPanic:
-        assertion.kind = 3;
+        assertion.kind = FailureKind::RustPanic;
+        break;
+    case AK::AssertionFailureKind::MainReturnedError:
+        assertion.kind = FailureKind::MainReturnedError;
+        break;
+    case AK::AssertionFailureKind::UnexpectedError:
+        assertion.kind = FailureKind::UnexpectedError;
         break;
     }
     auto append = [&](StringView text, bool is_location = false) {
@@ -100,7 +106,8 @@ Assertion sanitize_assertion(AK::AssertionFailureKind kind, char const* message)
     while (text_length < maximum_message_length && message[text_length] != '\0')
         ++text_length;
     StringView text { message, text_length };
-    auto location_separator = text.find_last(" at "sv);
+    // An error names no source location, so any " at " in it is part of the message.
+    auto location_separator = kind == AK::AssertionFailureKind::MainReturnedError ? Optional<size_t> {} : text.find_last(" at "sv);
     if (!location_separator.has_value()) {
         append(text);
     } else {
@@ -123,7 +130,7 @@ Assertion sanitize_assertion(AK::AssertionFailureKind kind, char const* message)
 Assertion sanitize_sandbox_violation(char const* description)
 {
     Assertion assertion;
-    assertion.kind = 4;
+    assertion.kind = FailureKind::SandboxViolation;
     size_t length = 0;
     while (description[length] != '\0') {
         if (assertion.length == assertion.message.size()) {

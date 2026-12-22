@@ -5,7 +5,6 @@
  */
 
 #include <AK/Format.h>
-#include <AK/MaybeOwned.h>
 #include <AK/String.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
@@ -125,6 +124,7 @@ TEST_CASE(file_buffered_write_and_seek)
     EXPECT_EQ(file->tell().release_value(), 10ul);
 }
 
+#if !defined(AK_OS_WINDOWS)
 TEST_CASE(file_adopt_fd)
 {
     int rc = TRY_OR_FAIL(Core::File::open("./long_lines.txt"sv, Core::File::OpenMode::Read))->leak_fd();
@@ -151,6 +151,7 @@ TEST_CASE(file_adopt_invalid_fd)
     EXPECT(maybe_file.is_error());
     EXPECT_EQ(maybe_file.error().code(), EBADF);
 }
+#endif
 
 TEST_CASE(file_adopt_handle)
 {

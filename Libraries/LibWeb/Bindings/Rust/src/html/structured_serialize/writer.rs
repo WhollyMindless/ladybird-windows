@@ -18,10 +18,12 @@ use std::sync::Arc;
 
 use ak::{Utf16String, Utf16StringUnits};
 use libjs_rust::api::{
-    ArrayBuffer, BigInt, DataBlockStorage, DeferGc, Gc, MarkedVec, SharedByMessage, SharedStorePin, Vm,
+    ArrayBuffer, BigInt, DataBlockStorage, DeferGc, Gc, MarkedVec, SharedByMessage, SharedStorePin, Value, Vm,
 };
 use libwebcommon_rust::html::serialization_records::{RecordEncoder, SerializationType};
 
+use crate::bindings::Exception;
+use crate::file_api::blob::SharedBytes;
 use crate::html::structured_serialize::cpp::{IPCSerializationRecord, StorageSerializationRecord};
 use crate::html::structured_serialize::message_record::{MessageRecord, SharedMemory};
 use crate::html::structured_serialize::serializable::serializable_interface_storage_identifier;
@@ -30,11 +32,16 @@ use crate::web_assembly::memory::shared_memory_of_buffer;
 /// The record of a structured serialization, which the serialization writes its values to.
 pub(crate) struct StructuredSerializeWriter<'vm> {
     encoder: RefCell<RecordEncoder>,
+    pub(crate) uncloneable: Option<fn(Value) -> Exception>,
+    pub(crate) include_data_property: Option<fn(Value) -> bool>,
     /// The SharedArrayBuffers that an IPC record shares with a deserialization in the same agent, by their index in
     /// this same-agent side table.
     shared_array_buffers: MarkedVec<'vm, Gc<ArrayBuffer>>,
     /// The shared memory that a MessageRecord, which may reach agents in other processes, hands over beside its bytes.
     shared_memory: Option<RefCell<Vec<SharedMemory>>>,
+    /// The immutable bytes of Blobs that a MessageRecord carries beside its bytes, which only a record that every route
+    /// out of the process copies them from has.
+    shared_bytes: Option<RefCell<Vec<SharedBytes>>>,
     /// The stores and the shared WebAssembly memories that a message names, which only a record that may reach an agent
     /// on another thread has.
     stores_of_message: Option<RefCell<Vec<SharedByMessage>>>,
@@ -45,8 +52,11 @@ impl<'vm> StructuredSerializeWriter<'vm> {
     pub(crate) fn new(vm: &'vm Vm, serialization_type: SerializationType) -> Self {
         Self {
             encoder: RefCell::new(RecordEncoder::new(serialization_type)),
+            uncloneable: None,
+            include_data_property: None,
             shared_array_buffers: MarkedVec::new(vm),
             shared_memory: None,
+            shared_bytes: None,
             stores_of_message: None,
             shared_store_pin: RefCell::new(None),
         }
@@ -59,6 +69,14 @@ impl<'vm> StructuredSerializeWriter<'vm> {
             shared_memory: Some(RefCell::new(Vec::new())),
             stores_of_message: Some(RefCell::new(Vec::new())),
             ..Self::new(vm, SerializationType::Ipc)
+        }
+    }
+
+    /// The writer of a message whose MessageRecord carries the immutable bytes of Blobs beside its bytes.
+    pub(crate) fn new_for_message_sharing_bytes(vm: &'vm Vm) -> Self {
+        Self {
+            shared_bytes: Some(RefCell::new(Vec::new())),
+            ..Self::new_for_message(vm)
         }
     }
 
@@ -166,6 +184,22 @@ impl<'vm> StructuredSerializeWriter<'vm> {
         index
     }
 
+    pub(crate) fn shares_bytes(&self) -> bool {
+        self.shared_bytes.is_some()
+    }
+
+    /// Carries the immutable bytes beside the record, and returns their index there.
+    pub(crate) fn append_shared_bytes(&self, bytes: SharedBytes) -> u32 {
+        let mut list = self
+            .shared_bytes
+            .as_ref()
+            .expect("the record carries shared bytes")
+            .borrow_mut();
+        let index = u32::try_from(list.len()).expect("a record shares fewer than 2^32 byte sequences");
+        list.push(bytes);
+        index
+    }
+
     /// The index that the next shared memory handed over beside the record gets.
     pub(crate) fn next_shared_memory_index(&self) -> u32 {
         let list = self
@@ -223,6 +257,7 @@ impl<'vm> StructuredSerializeWriter<'vm> {
             bytes: self.encoder.into_inner().into_bytes(),
             shared_array_buffers: self.shared_array_buffers.values().to_vec(),
             shared_memory: shared_memory.into_inner(),
+            shared_bytes: self.shared_bytes.map(RefCell::into_inner).unwrap_or_default(),
         }
     }
 

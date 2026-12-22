@@ -42,11 +42,18 @@ public:
     void for_each_process_statistics(Function<void(Process&, Core::Platform::ProcessInfo const&)>);
     Optional<Process> remove_process(u64 child_id);
     void remove_all_processes();
+#if defined(LADYBIRD_PGO_GENERATE)
+    Vector<Core::Process> take_removed_processes() { return move(m_removed_processes); }
+#endif
     Optional<Process&> find_process(pid_t);
     Optional<Process&> find_child(u64 child_id);
     ErrorOr<void> terminate_child(u64 child_id, Core::Process::TerminationMode);
+    ErrorOr<void> watch_for_exit(Core::Process const&, Function<void()> on_exit);
     void cancel_forced_exit(u64 child_id);
     void force_exit_after_timeout(u64 child_id, int timeout_ms);
+#if !defined(AK_OS_WINDOWS)
+    void handle_exited_processes();
+#endif
 
 #if defined(AK_OS_MACH)
     void set_process_task_name_port(pid_t, Core::MachPort&&);
@@ -74,10 +81,14 @@ private:
     void check_web_content_memory_use();
 
     Core::Platform::ProcessStatistics m_statistics;
+#if defined(LADYBIRD_PGO_GENERATE)
+    Vector<Core::Process> m_removed_processes;
+#endif
     HashMap<u64, Process> m_processes;
     // NB: Exit notifications and statistics name processes by PID.
     HashMap<pid_t, u64> m_child_ids_by_pid;
     HashMap<u64, RefPtr<Core::Timer>> m_forced_exit_timers;
+    HashMap<pid_t, Function<void()>> m_exit_callbacks;
     u64 m_web_content_memory_limit { 0 };
     RefPtr<Core::Timer> m_web_content_memory_limit_timer;
     // NB: A helper ended for its memory use stays in the table until its exit is handled.

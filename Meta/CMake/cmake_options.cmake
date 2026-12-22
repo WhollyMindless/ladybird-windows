@@ -1,5 +1,6 @@
 option(BUILD_SHARED_LIBS "Build shared libraries instead of static libraries" ON)
 
+option(ENABLE_ALLOCATION_TRACING "Record AK allocation lifetimes" OFF)
 option(ENABLE_COMPILETIME_FORMAT_CHECK "Enable compiletime format string checks" ON)
 option(ENABLE_UNDEFINED_SANITIZER "Enable undefined behavior sanitizer testing in gcc/clang" OFF)
 option(UNDEFINED_BEHAVIOR_IS_FATAL "Make undefined behavior sanitizer errors non-recoverable" OFF)
@@ -46,10 +47,12 @@ if (NOT LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 option(LADYBIRD_GENERATE_DSYM "Generate dSYM bundles for binaries and libraries (macOS only)" OFF)
 option(LADYBIRD_GENERATE_SYMBOL_FILES "Build with debug info and write the symbols of the installed executables to separate files" OFF)
-if (LADYBIRD_GENERATE_SYMBOL_FILES AND MSVC)
-    message(FATAL_ERROR "LADYBIRD_GENERATE_SYMBOL_FILES is not supported with MSVC-style toolchains")
-endif()
 option(LADYBIRD_BASELINE_CPU_TARGET "Use a common CPU baseline for portable binaries and ccache sharing" OFF)
+
+set(LADYBIRD_BROWSER_NAME "Ladybird" CACHE STRING "Name of the browser built around the Ladybird engine")
+if (LADYBIRD_BROWSER_NAME STREQUAL "")
+    set(LADYBIRD_BROWSER_NAME "Ladybird")
+endif()
 
 set(LADYBIRD_VERSION "" CACHE STRING "Version of a release, such as 2026.46.0")
 set(LADYBIRD_BROWSER_VERSION "${PROJECT_VERSION}")
@@ -70,6 +73,19 @@ set(LADYBIRD_PACKAGE_INSTALL_PREFIX "/opt/ladybird")
 option(ENABLE_ADDRESS_SANITIZER "Enable address sanitizer testing in gcc/clang" OFF)
 option(ENABLE_MEMORY_SANITIZER "Enable memory sanitizer testing in gcc/clang" OFF)
 option(ENABLE_THREAD_SANITIZER "Enable thread sanitizer testing in gcc/clang" OFF)
+
+# AK checks the running kernel's page size, including for cross-built
+# binaries and packages installed on a different Linux host.
+set(ladybird_allocator_supported OFF)
+if (CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Windows)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(ladybird_allocator_supported ON)
+endif()
+
+# Sanitizers need to observe allocations and frees through the system allocator.
+include(CMakeDependentOption)
+cmake_dependent_option(ENABLE_LADYBIRD_ALLOCATOR "Use LibAllocator for AK and Rust allocations" ON
+    "ladybird_allocator_supported;NOT ENABLE_ADDRESS_SANITIZER;NOT ENABLE_MEMORY_SANITIZER;NOT ENABLE_THREAD_SANITIZER" OFF)
+
 option(ENABLE_FUZZERS "Build fuzzing targets" OFF)
 option(ENABLE_FUZZERS_LIBFUZZER "Build fuzzers using Clang's libFuzzer" OFF)
 option(ENABLE_FUZZERS_OSSFUZZ "Build OSS-Fuzz compatible fuzzers" OFF)
@@ -77,6 +93,8 @@ option(LADYBIRD_ENABLE_CCACHE "Compile through ccache when it is installed" ON)
 set(LAGOM_USE_LINKER "" CACHE STRING "The linker to use (e.g. lld, mold) instead of the system default")
 set(LAGOM_LINK_POOL_SIZE "" CACHE STRING "The maximum number of parallel jobs to use for linking")
 option(LADYBIRD_ENABLE_LTO "Enable link-time optimization" OFF)
+option(LADYBIRD_PGO_GENERATE "Instrument the build to record a profile for profile-guided optimization" OFF)
+set(LADYBIRD_PGO_PROFILE "" CACHE FILEPATH "The merged profile to optimize the build with")
 option(ENABLE_LAGOM_COVERAGE_COLLECTION "Enable code coverage instrumentation for lagom binaries in clang" OFF)
 
 if (ENABLE_FUZZERS_LIBFUZZER)

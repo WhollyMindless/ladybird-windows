@@ -40,12 +40,6 @@ public:
     template<typename T>
     ErrorOr<void> encode(T const& value);
 
-    ErrorOr<void> extend_capacity(size_t capacity)
-    {
-        TRY(m_buffer.extend_data_capacity(capacity));
-        return {};
-    }
-
     ErrorOr<void> append(u8 const* values, size_t count)
     {
         TRY(m_buffer.append_data(values, count));
@@ -133,6 +127,9 @@ ErrorOr<void> encode(Encoder&, URL::URL const&);
 
 template<>
 ErrorOr<void> encode(Encoder&, URL::Origin const&);
+
+template<>
+ErrorOr<void> encode(Encoder&, URL::Origin::Tuple const&);
 
 template<>
 ErrorOr<void> encode(Encoder&, URL::Host const&);

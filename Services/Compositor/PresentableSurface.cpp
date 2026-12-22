@@ -59,12 +59,14 @@ NonnullRefPtr<PresentableSurface> PresentableSurface::create_over_iosurface(Nonn
     return create_with_window_server_surface(move(painting_surface), origin, { .kind = RustFFI::WindowServerSurfaceKind::IOSurface, .handle = buffer.iosurface_handle().core_foundation_pointer(), .owner = owner });
 }
 
-ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create_over_new_iosurface(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
+ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create_over_new_iosurface(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::PixelRange pixel_range)
 {
-    auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size)));
+    if (!skia_backend_context && pixel_range == Gfx::PixelRange::Extended)
+        return Error::from_string_literal("An extended-range IOSurface requires a GPU context");
+    auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size, pixel_range)));
     auto painting_surface = skia_backend_context
-        ? Gfx::PaintingSurface::create_from_shared_image_buffer(*buffer, *skia_backend_context)
-        : Gfx::PaintingSurface::wrap_bitmap(*buffer->bitmap());
+        ? TRY(Gfx::PaintingSurface::create_from_shared_image_buffer(*buffer, *skia_backend_context))
+        : Gfx::PaintingSurface::wrap_iosurface_bitmap(*buffer);
     auto const& buffer_of_surface = *buffer;
     return create_over_iosurface(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, buffer_of_surface, move(buffer));
 }
@@ -122,113 +124,22 @@ void PresentableSurface::unref() const
     RustFFI::compositor_presentable_surface_release(this);
 }
 
-WeakPresentableSurface::WeakPresentableSurface(PresentableSurface const& surface)
-    : m_weak(RustFFI::compositor_presentable_surface_downgrade(&surface))
-{
-}
-
-WeakPresentableSurface::WeakPresentableSurface(WeakPresentableSurface&& other)
-    : m_weak(exchange(other.m_weak, nullptr))
-{
-}
-
-WeakPresentableSurface& WeakPresentableSurface::operator=(WeakPresentableSurface&& other)
-{
-    if (this != &other) {
-        RustFFI::compositor_weak_presentable_surface_destroy(m_weak);
-        m_weak = exchange(other.m_weak, nullptr);
-    }
-    return *this;
-}
-
-WeakPresentableSurface::~WeakPresentableSurface()
-{
-    RustFFI::compositor_weak_presentable_surface_destroy(m_weak);
-}
-
-RefPtr<PresentableSurface> WeakPresentableSurface::strong_ref() const
-{
-    if (!m_weak)
-        return nullptr;
-    auto const* surface = RustFFI::compositor_weak_presentable_surface_upgrade(m_weak);
-    if (!surface)
-        return nullptr;
-    return adopt_presentable_surface(surface);
-}
-
-PresentableSurfacePool::PresentableSurfacePool()
-    : m_pool(RustFFI::compositor_presentable_surface_pool_create())
-{
-}
-
-PresentableSurfacePool::PresentableSurfacePool(PresentableSurfacePool&& other)
-    : m_pool(exchange(other.m_pool, nullptr))
-{
-}
-
-PresentableSurfacePool& PresentableSurfacePool::operator=(PresentableSurfacePool&& other)
-{
-    if (this != &other) {
-        RustFFI::compositor_presentable_surface_pool_destroy(m_pool);
-        m_pool = exchange(other.m_pool, nullptr);
-    }
-    return *this;
-}
-
-PresentableSurfacePool::~PresentableSurfacePool()
-{
-    RustFFI::compositor_presentable_surface_pool_destroy(m_pool);
-}
-
-namespace {
-
-struct SurfaceCreation {
-    Gfx::IntSize size;
-    RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context;
-    Optional<Error> error;
-};
-
-}
-
-ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurfacePool::create_surface(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
+ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::PixelRange pixel_range)
 {
     // NB: A surface larger than the GPU's largest texture can't be a sublayer of its own, so it's drawn into the frame
     //     from memory instead.
     [[maybe_unused]] bool gpu_can_hold_surface_as_one_texture = skia_backend_context && skia_backend_context->can_hold_texture_of_size(size);
 #ifdef AK_OS_MACOS
     if (gpu_can_hold_surface_as_one_texture)
-        return PresentableSurface::try_create_over_new_iosurface(size, skia_backend_context);
+        return PresentableSurface::try_create_over_new_iosurface(size, skia_backend_context, pixel_range);
 #elif defined(USE_DIRECTX)
-    if (gpu_can_hold_surface_as_one_texture)
+    if (pixel_range == Gfx::PixelRange::Standard && gpu_can_hold_surface_as_one_texture)
         return create_surface_shown_by_window_server(size, *skia_backend_context);
 #endif
+    if (pixel_range == Gfx::PixelRange::Extended)
+        return Error::from_string_literal("No window server surface for extended-range tiles");
     auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context));
     return PresentableSurface::create(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft);
-}
-
-static PresentableSurface const* create_surface_for_pool(void* context)
-{
-    auto& creation = *static_cast<SurfaceCreation*>(context);
-    auto surface = PresentableSurfacePool::create_surface(creation.size, creation.skia_backend_context);
-    if (surface.is_error()) {
-        creation.error = surface.release_error();
-        return nullptr;
-    }
-    return &surface.release_value().leak_ref();
-}
-
-ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurfacePool::surface_for_next_content(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
-{
-    if (!m_pool)
-        m_pool = RustFFI::compositor_presentable_surface_pool_create();
-    SurfaceCreation creation { size, skia_backend_context, {} };
-    auto const* surface = RustFFI::compositor_presentable_surface_pool_surface_for_next_content(m_pool, size, skia_backend_context.ptr(), create_surface_for_pool, &creation);
-    if (!surface) {
-        if (creation.error.has_value())
-            return creation.error.release_value();
-        return Error::from_string_literal("Every surface of the pool is busy");
-    }
-    return adopt_presentable_surface(surface);
 }
 
 }

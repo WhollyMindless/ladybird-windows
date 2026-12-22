@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_enums::keyword_from_ascii_case_insensitive;
 use crate::css::css_tokenizer::tokenize_for_parser;
 use crate::css::ffi_support::{FfiUtf16View, OwnedArc};
 use crate::css::parser::arbitrary_substitution::{
@@ -342,13 +341,11 @@ fn parse_node(context: &ParseContext, syntax: &SyntaxNode, tokens: &mut TokenStr
             if !identifier_matches(identifier, value, *case_sensitive) {
                 return None;
             }
-            if let Some(keyword) = keyword_from_ascii_case_insensitive(value) {
-                Some(StyleValueData::Keyword { keyword })
-            } else {
-                Some(StyleValueData::CustomIdent {
-                    custom_ident: CssString::from_utf16(value),
-                })
-            }
+            // NB: A literal identifier of the syntax is that identifier, even where it names a keyword such as
+            //     currentcolor, so it is never taken for a color or another value that keyword would be.
+            Some(StyleValueData::CustomIdent {
+                custom_ident: CssString::from_utf16(value),
+            })
         }
         SyntaxNode::Type(syntax_type) => parse_type(context, *syntax_type, tokens),
         SyntaxNode::Multiplier { child, multiplier } => {
@@ -369,10 +366,11 @@ fn parse_node(context: &ParseContext, syntax: &SyntaxNode, tokens: &mut TokenStr
                     _ => break,
                 }
             }
+            // NB: Every item of a multiplied value is significant, so a list of equal items isn't collapsed into one.
             Some(value_list(
                 values,
                 u8::from(*multiplier == SyntaxMultiplier::CommaSeparated),
-                true,
+                false,
             ))
         }
         SyntaxNode::Alternatives(alternatives) => {
@@ -544,7 +542,7 @@ mod tests {
             declared_namespaces: None,
             document_url: ak::Span::default(),
             document_base_url: ak::Span::default(),
-            length_resolution_context: None,
+            viewport_size: None,
             random_function_index: Some(random_function_index),
         }
     }
@@ -626,10 +624,7 @@ mod tests {
         let random_function_index = RandomFunctionIndex::default();
         let context = context(&random_function_index);
         let source = utf16("1.00px");
-        let values = consume_a_list_of_component_values(
-            crate::css::css_tokenizer::tokenize_for_parser_without_source(b"1.00px").into_vec(),
-        )
-        .unwrap();
+        let values = crate::css::parser::value_parser::component_values_from_source(b"1.00px").unwrap();
         let Some(StyleValueData::Unresolved(unresolved_payload)) =
             parse_with_syntax_component_values(&context, &values, &SyntaxNode::Universal, Some(&source))
         else {

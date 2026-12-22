@@ -13,6 +13,8 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
+use crate::runtime::abstract_operations::SYMBOL_SPECIES_GETTER;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -28,7 +30,8 @@ use crate::runtime::regexp_legacy_static_properties::{
 use crate::runtime::regexp_object::{RegExpObject, regexp_alloc};
 use crate::runtime::string_prototype::code_point_at;
 use crate::runtime::value::same_value;
-use crate::utf16::{Utf16StringBuilder, Utf16View, is_unicode_surrogate};
+use crate::utf16::{Utf16StringBuilder, Utf16View};
+use ak::character_types::is_unicode_surrogate;
 
 fn is_syntax_character(code_point: u32) -> bool {
     const SYNTAX_CHARACTERS: &[u8] = b"^$\\.*+?()[]{}|";
@@ -74,9 +77,6 @@ pub fn is_raw_native_function_running(
     }
 }
 
-/// The getter of RegExp[@@species], which has_intrinsic_symbol_species_getter() looks for.
-static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(RegExpConstructor::symbol_species_getter);
-
 #[repr(C)]
 #[derive(Trace)]
 pub struct RegExpConstructor {
@@ -99,14 +99,14 @@ impl RegExpConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.RegExp.as_string().clone()),
+                Some(NAMES.RegExp.as_string().clone()),
             ),
             legacy_static_properties: RegExpLegacyStaticProperties::default(),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 22.2.5.2 RegExp.prototype, https://tc39.es/ecma262/#sec-regexp.prototype
         object.define_direct_property(
@@ -230,7 +230,7 @@ impl RegExpConstructor {
         // b. If patternIsRegExp is true and flags is undefined, then
         if pattern_is_regexp && flags.is_undefined() {
             // i. Let patternConstructor be ? Get(pattern, "constructor").
-            let pattern_constructor = pattern.as_object().get(vm, &vm.names.constructor)?;
+            let pattern_constructor = pattern.as_object().get(vm, &NAMES.constructor)?;
 
             // ii. If SameValue(newTarget, patternConstructor) is true, return pattern.
             if same_value(Value::from_object(new_target), pattern_constructor) {
@@ -290,12 +290,12 @@ impl RegExpConstructor {
         // 5. Else if patternIsRegExp is true, then
         else if pattern_is_regexp {
             // a. Let P be ? Get(pattern, "source").
-            pattern_value = pattern.as_object().get(vm, &vm.names.source)?;
+            pattern_value = pattern.as_object().get(vm, &NAMES.source)?;
 
             // b. If flags is undefined, then
             if flags.is_undefined() {
                 // i. Let F be ? Get(pattern, "flags").
-                flags_value = pattern.as_object().get(vm, &vm.names.flags)?;
+                flags_value = pattern.as_object().get(vm, &NAMES.flags)?;
             }
             // c. Else, let F be flags.
             else {
@@ -370,13 +370,6 @@ impl RegExpConstructor {
         )))
     }
 
-    // 22.2.5.3 get RegExp [ %Symbol.species% ], https://tc39.es/ecma262/#sec-get-regexp-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
-    }
-
     // Whether @@species still resolves to the intrinsic getter, which hands back its this value — so a
     // SpeciesConstructor that reaches this constructor would observe nothing and return %RegExp%.
     pub fn has_intrinsic_symbol_species_getter(&self, vm: &Vm) -> bool {
@@ -387,7 +380,7 @@ impl RegExpConstructor {
             return false;
         }
 
-        let Some(getter) = species.value.as_accessor().getter() else {
+        let Some(getter) = species.value.as_accessor().getter(vm) else {
             return false;
         };
         is_raw_native_function_running(vm, getter, SYMBOL_SPECIES_GETTER)
@@ -563,7 +556,7 @@ fn encode_for_regexp_escape(code_point: u32) -> Utf16String {
     if (code_point < 0x80 && TO_ESCAPE.contains(&(code_point as u8)))
         || is_whitespace(code_point)
         || is_line_terminator(code_point)
-        || (code_point <= 0xFFFF && is_unicode_surrogate(code_point as u16))
+        || is_unicode_surrogate(code_point)
     {
         // a. Let cNum be the numeric value of c.
         // b. If cNum ≤ 0xFF, then

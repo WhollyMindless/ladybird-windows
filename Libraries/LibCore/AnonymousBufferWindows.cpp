@@ -61,11 +61,6 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_handle(Handle handle, size
     return AnonymousBuffer(move(impl));
 }
 
-ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_anon_fd(int fd, size_t size)
-{
-    return create_from_handle(Handle::adopt(to_handle(fd)), size);
-}
-
 ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot() const
 {
     return snapshot(0, size());
@@ -92,14 +87,6 @@ ErrorOr<void> AnonymousBuffer::validate_backing_size() const
     // MapViewOfFile refuses a view that extends past the section, so the mapping AnonymousBufferImpl::create made
     // already proved the section covers the size.
     return {};
-}
-
-void AnonymousBuffer::populate_for_reading() const
-{
-    if (!is_valid() || size() == 0)
-        return;
-    WIN32_MEMORY_RANGE_ENTRY range { const_cast<void*>(m_impl->data()), size() };
-    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
 }
 
 }

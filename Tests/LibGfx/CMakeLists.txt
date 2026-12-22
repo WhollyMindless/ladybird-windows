@@ -3,11 +3,9 @@ ladybird_test_suite(LibGfx)
 set(TEST_SOURCES
     TestColor.cpp
     TestFont.cpp
-    TestFontCatalog.cpp
     TestImageDecoder.cpp
     TestImageWriter.cpp
     TestRect.cpp
-    TestSharedFontProvider.cpp
     TestWOFF.cpp
     TestWOFF2.cpp
     TestYUVData.cpp
@@ -15,13 +13,18 @@ set(TEST_SOURCES
 
 list(APPEND TEST_SOURCES TestBitmapSequence.cpp TestShareableBitmap.cpp)
 
-if (USE_VULKAN_DMABUF_IMAGES)
-    list(APPEND TEST_SOURCES TestLinuxDmaBufFormat.cpp)
+if (HAS_VULKAN)
+    list(APPEND TEST_SOURCES TestVulkanContext.cpp)
+    target_link_libraries(TestLibGfx PRIVATE Vulkan::Vulkan)
 endif()
 
-# Imports images through IOSurfaces, which only macOS has.
+if (USE_VULKAN_DMABUF_IMAGES)
+    list(APPEND TEST_SOURCES TestDrmRenderNode.cpp TestLinuxDmaBufFormat.cpp)
+endif()
+
+# Imports images through IOSurfaces, and drives Metal, which only macOS has.
 if (APPLE)
-    list(APPEND TEST_SOURCES TestSharedImageBuffer.cpp)
+    list(APPEND TEST_SOURCES TestMetalContext.cpp TestSharedImageBuffer.cpp)
 endif()
 
 # Opens the LibGfx and LibWeb shared libraries by name to reach their copies of the Rust graphics crate.
@@ -38,9 +41,25 @@ endif()
 
 target_sources(TestLibGfx PRIVATE ${TEST_SOURCES})
 target_link_libraries(TestLibGfx PRIVATE LibGfx LibImageDecoders LibIPC LibThreading harfbuzz)
-set_property(SOURCE TestSharedFontProvider.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
 
-# The fallback test installs its own process-wide Fontconfig configuration.
+# This test takes the installed fonts of its process from a font service.
+if (APPLE OR LINUX)
+    ladybird_test(TestFontService.cpp LibGfx LIBS LibGfx LibIPC LibThreading)
+endif()
+
+# These tests install their own process-wide Fontconfig configuration.
 if (HAS_FONTCONFIG)
-    ladybird_test(TestFontconfigFallback.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
+    ladybird_test(TestFontconfigFallback.cpp LibGfx LIBS LibGfx LibIPC Fontconfig::Fontconfig)
+    if (LINUX AND BUILD_SHARED_LIBS)
+        ladybird_test(TestFontconfigFallbackCache.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig ${CMAKE_DL_LIBS})
+        target_link_options(TestFontconfigFallbackCache PRIVATE LINKER:--export-dynamic-symbol=FcFontSort)
+    endif()
+    if (NOTO_EMOJI_FONT)
+        add_dependencies(TestFontconfigFallback ladybird_build_resource_files)
+        target_compile_definitions(TestFontconfigFallback PRIVATE TEST_RESOURCE_ROOT="${CMAKE_BINARY_DIR}/${IN_BUILD_PREFIX}${CMAKE_INSTALL_DATADIR}/Lagom")
+    endif()
+    ladybird_test(TestFontconfigFamilies.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
+    ladybird_test(TestFontconfigMonospacedDefault.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
+    ladybird_test(TestFontconfigRendering.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
+    ladybird_test(TestFontconfigRules.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
 endif()

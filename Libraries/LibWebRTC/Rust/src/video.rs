@@ -12,7 +12,6 @@ use bytes::Bytes;
 use webrtc::media::io::sample_builder::SampleBuilder;
 use webrtc::rtp::codecs::h264::H264Packet;
 use webrtc::rtp::codecs::vp8::Vp8Packet;
-use webrtc::rtp::codecs::vp9::Vp9Packet;
 use webrtc::rtp::packet::Packet;
 use webrtc::rtp::packetizer::Depacketizer;
 
@@ -155,9 +154,87 @@ impl H264Depacketizer {
     }
 }
 
+// https://datatracker.ietf.org/doc/html/rfc9628#section-4.2
+/// How long the payload descriptor at the start of a VP9 packet is, if the packet holds all of it.
+fn vp9_payload_descriptor_length(packet: &[u8]) -> Option<usize> {
+    let descriptor = *packet.first()?;
+    let has_picture_id = descriptor & 0x80 != 0;
+    let is_inter_picture_predicted = descriptor & 0x40 != 0;
+    let has_layer_indices = descriptor & 0x20 != 0;
+    // F "MUST also be set to zero and ignored by receivers" if I is.
+    let is_flexible_mode = has_picture_id && descriptor & 0x10 != 0;
+    let has_scalability_structure = descriptor & 0x02 != 0;
+    let mut length = 1;
+    if has_picture_id {
+        // M: whether the picture ID is 15 bits rather than 7.
+        length += if *packet.get(length)? & 0x80 != 0 { 2 } else { 1 };
+    }
+    if has_layer_indices {
+        // TL0PICIDX follows the layer indices in non-flexible mode.
+        length += if is_flexible_mode { 1 } else { 2 };
+    }
+    if is_flexible_mode && is_inter_picture_predicted {
+        // "P,F: | P_DIFF |N| up to 3 times", where N says whether another follows.
+        const MAXIMUM_REFERENCES: usize = 3;
+        for reference in 1..=MAXIMUM_REFERENCES {
+            let has_another = *packet.get(length)? & 0x01 != 0;
+            length += 1;
+            if !has_another {
+                break;
+            }
+            if reference == MAXIMUM_REFERENCES {
+                return None;
+            }
+        }
+    }
+    if has_scalability_structure {
+        // https://datatracker.ietf.org/doc/html/rfc9628#section-4.2.1
+        let structure = *packet.get(length)?;
+        length += 1;
+        let spatial_layers = usize::from(structure >> 5) + 1;
+        if structure & 0x10 != 0 {
+            // Each spatial layer's width and height, two octets each.
+            length += 4 * spatial_layers;
+        }
+        if structure & 0x08 != 0 {
+            let pictures = *packet.get(length)?;
+            length += 1;
+            for _ in 0..pictures {
+                // T, U, and R, the number of P_DIFF octets that follow.
+                let references = usize::from((*packet.get(length)? >> 2) & 0x03);
+                length += 1 + references;
+            }
+        }
+    }
+    (length <= packet.len()).then_some(length)
+}
+
+/// The VP9 depacketizer, which takes off each packet's payload descriptor.
+///
+/// NB: webrtc-rs's refuses a packet with three reference indices, which RFC 9628 allows, and keeps the reference
+///     indices of each packet it reads, so that it goes on to refuse every inter frame of flexible mode.
+#[derive(Default)]
+struct Vp9Depacketizer;
+
+impl Depacketizer for Vp9Depacketizer {
+    fn depacketize(&mut self, packet: &Bytes) -> Result<Bytes, webrtc::rtp::Error> {
+        let length = vp9_payload_descriptor_length(packet).ok_or(webrtc::rtp::Error::ErrShortPacket)?;
+        Ok(packet.slice(length..))
+    }
+
+    // B: the start of a frame.
+    fn is_partition_head(&self, payload: &Bytes) -> bool {
+        payload.first().is_some_and(|descriptor| descriptor & 0x08 != 0)
+    }
+
+    fn is_partition_tail(&self, marker: bool, _: &Bytes) -> bool {
+        marker
+    }
+}
+
 enum AnyDepacketizer {
     Vp8(Vp8Packet),
-    Vp9(Vp9Packet),
+    Vp9(Vp9Depacketizer),
     H264(H264Depacketizer),
 }
 
@@ -203,13 +280,90 @@ pub struct FrameAssembler {
     /// The RTP timestamps of the VP9 frames whose packets are with the builder, and whether each is a key frame.
     vp9_frames: VecDeque<(u32, bool)>,
     contributing_sources: VecDeque<(u32, Vec<u32>)>,
+    padding: PaddingRemover,
+}
+
+/// Renumbers media packets to exclude padding used for bandwidth probing.
+/// The sample builder mistakes padding for lost media unless it shares the preceding frame's timestamp.
+#[derive(Default)]
+struct PaddingRemover {
+    /// Last sequence number, extended beyond 16 bits.
+    last_sequence_number: Option<u64>,
+    highest_media_sequence_number: Option<u64>,
+    /// Recent padding sequence numbers in order; evicted entries are counted below.
+    recent_padding: VecDeque<u64>,
+    earlier_padding_count: u64,
+    /// The highest padding sequence number evicted. Nothing at or below it can be placed among the padding anymore.
+    last_evicted_padding: Option<u64>,
+}
+
+impl PaddingRemover {
+    /// Leave room for packets that arrive from before the first sequence number seen.
+    const FIRST_SEQUENCE_NUMBER_BASE: u64 = 1 << 32;
+
+    fn extend(&mut self, sequence_number: u16) -> u64 {
+        let extended = match self.last_sequence_number {
+            None => Self::FIRST_SEQUENCE_NUMBER_BASE + u64::from(sequence_number),
+            Some(last) => last.wrapping_add_signed(i64::from(sequence_number.wrapping_sub(last as u16) as i16)),
+        };
+        self.last_sequence_number = Some(extended);
+        extended
+    }
+
+    fn note_padding(&mut self, sequence_number: u16) {
+        let sequence_number = self.extend(sequence_number);
+        // Later media has already been numbered, so late padding must remain a gap, like a lost packet.
+        if self
+            .highest_media_sequence_number
+            .is_some_and(|highest| highest > sequence_number)
+        {
+            return;
+        }
+        // Padding this old has either been counted already or can no longer be.
+        if self.is_older_than_history(sequence_number) {
+            return;
+        }
+        match self.recent_padding.binary_search(&sequence_number) {
+            Ok(_) => return,
+            Err(index) => self.recent_padding.insert(index, sequence_number),
+        }
+        if self.recent_padding.len() > usize::from(MAX_LATE_PACKETS) * 4 {
+            self.last_evicted_padding = self.recent_padding.pop_front();
+            self.earlier_padding_count += 1;
+        }
+    }
+
+    fn is_older_than_history(&self, sequence_number: u64) -> bool {
+        self.last_evicted_padding
+            .is_some_and(|evicted| sequence_number <= evicted)
+    }
+
+    /// The number a media packet would have had if no padding had been sent, or nothing for a packet so late that
+    /// the padding around it has been forgotten. That is far later than the sample builder would take it anyway.
+    fn without_padding(&mut self, sequence_number: u16) -> Option<u16> {
+        let sequence_number = self.extend(sequence_number);
+        if self.is_older_than_history(sequence_number) {
+            return None;
+        }
+        if self
+            .highest_media_sequence_number
+            .is_none_or(|highest| sequence_number > highest)
+        {
+            self.highest_media_sequence_number = Some(sequence_number);
+        }
+        let padding_before = self.earlier_padding_count
+            + self
+                .recent_padding
+                .partition_point(|padding| *padding < sequence_number) as u64;
+        Some(sequence_number.wrapping_sub(padding_before) as u16)
+    }
 }
 
 impl FrameAssembler {
     pub fn new(codec: VideoCodec) -> Self {
         let depacketizer = match codec {
             VideoCodec::Vp8 => AnyDepacketizer::Vp8(Vp8Packet::default()),
-            VideoCodec::Vp9 => AnyDepacketizer::Vp9(Vp9Packet::default()),
+            VideoCodec::Vp9 => AnyDepacketizer::Vp9(Vp9Depacketizer),
             VideoCodec::H264 => AnyDepacketizer::H264(H264Depacketizer::default()),
         };
         Self {
@@ -218,6 +372,7 @@ impl FrameAssembler {
             waiting_for_key_frame: true,
             vp9_frames: VecDeque::new(),
             contributing_sources: VecDeque::new(),
+            padding: PaddingRemover::default(),
         }
     }
 
@@ -255,7 +410,16 @@ impl FrameAssembler {
     }
 
     /// Takes a packet, and returns the frames it completed.
-    pub fn push(&mut self, packet: Packet) -> Vec<Frame> {
+    pub fn push(&mut self, mut packet: Packet) -> Vec<Frame> {
+        if packet.payload.is_empty() {
+            self.padding.note_padding(packet.header.sequence_number);
+            return Vec::new();
+        }
+        let Some(sequence_number) = self.padding.without_padding(packet.header.sequence_number) else {
+            return Vec::new();
+        };
+        packet.header.sequence_number = sequence_number;
+
         if self.codec == VideoCodec::Vp9
             && let Some(is_key_frame) = vp9_packet_begins_key_frame(&packet.payload)
             && !self
@@ -357,6 +521,79 @@ mod tests {
         packet
     }
 
+    /// A packet in flexible mode, as Chrome sends VP9: with a picture ID, layer indices, and for an inter frame its
+    /// reference indices (RFC 9628, section 4.2).
+    fn vp9_flexible_mode_packet(sequence_number: u16, timestamp: u32, picture_id: u8, references: u8) -> Packet {
+        let is_key_frame = references == 0;
+        let inter = if is_key_frame { 0x00 } else { 0x40 };
+        let mut payload = vec![0x80 | inter | 0x20 | 0x10 | 0x08 | 0x04, picture_id & 0x7f, 0x10];
+        for reference in 1..=references {
+            let has_another = u8::from(reference < references);
+            payload.push((reference << 1) | has_another);
+        }
+        payload.push(if is_key_frame { 0x82 } else { 0x86 });
+        Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number,
+                timestamp,
+                marker: true,
+                ..Default::default()
+            },
+            payload: Bytes::from(payload),
+        }
+    }
+
+    #[test]
+    fn vp9_inter_frames_in_flexible_mode_keep_coming_out() {
+        let mut assembler = FrameAssembler::new(VideoCodec::Vp9);
+        let packets = (0..11u16)
+            .map(|frame| vp9_flexible_mode_packet(frame, u32::from(frame) * 3000, frame as u8, u8::from(frame != 0)))
+            .collect();
+        let frames = push_all(&mut assembler, packets);
+        // The last frame stays in the builder until a later packet shows it is complete.
+        assert!(frames.len() >= 10, "only {} frames came out", frames.len());
+        assert!(frames[0].is_key_frame);
+        assert!(frames[1..].iter().all(|frame| !frame.is_key_frame));
+    }
+
+    #[test]
+    fn vp9_frames_with_up_to_three_references_come_out_whole() {
+        let mut assembler = FrameAssembler::new(VideoCodec::Vp9);
+        let packets = (0..8u16)
+            .map(|frame| {
+                let references = if frame == 0 { 0 } else { (frame % 3) as u8 + 1 };
+                vp9_flexible_mode_packet(frame, u32::from(frame) * 3000, frame as u8, references)
+            })
+            .collect();
+        let frames = push_all(&mut assembler, packets);
+        assert_eq!(frames.len(), 7);
+        // The descriptor is gone, and the frame's own bytes are left.
+        assert!(frames.iter().all(|frame| frame.data.len() == 1));
+    }
+
+    #[test]
+    fn vp9_payload_descriptors_are_measured() {
+        // Non-flexible mode, with a 15-bit picture ID, layer indices and TL0PICIDX.
+        assert_eq!(
+            vp9_payload_descriptor_length(&[0xa8, 0x81, 0x02, 0x00, 0x07, 0xff]),
+            Some(5)
+        );
+        // A scalability structure for two spatial layers with their resolutions, and a picture group of two whose
+        // second picture has a reference.
+        let structure = [0x0a, 0x38, 1, 0x40, 0, 0xb4, 2, 0x80, 1, 0x68, 2, 0x00, 0x24, 1, 0xaa];
+        assert_eq!(vp9_payload_descriptor_length(&structure), Some(structure.len() - 1));
+        // F means nothing without I, so this has layer indices and a TL0PICIDX, and no reference indices.
+        assert_eq!(vp9_payload_descriptor_length(&[0x78, 0x00, 0x07, 0xff]), Some(3));
+        // Four reference indices is one more than there may be.
+        assert_eq!(
+            vp9_payload_descriptor_length(&[0xd0, 0x01, 0x03, 0x05, 0x07, 0x08, 0xaa]),
+            None
+        );
+        // A descriptor that is cut short.
+        assert_eq!(vp9_payload_descriptor_length(&[0xd0, 0x01, 0x03]), None);
+        assert_eq!(vp9_payload_descriptor_length(&[0x8a, 0x80]), None);
+    }
+
     #[test]
     fn vp9_key_frames_are_found_whatever_the_frames_contain() {
         // Encrypted payload bytes need not match the frame type. Use bytes that suggest the opposite type.
@@ -440,6 +677,69 @@ mod tests {
         }
         assert!(refused);
         assert!(depacketizer.fragmented_unit_size.unwrap_or(0) <= MAX_H264_FRAGMENTED_UNIT_SIZE);
+    }
+
+    fn padding_packet(sequence_number: u16, timestamp: u32) -> Packet {
+        let mut packet = Packet::default();
+        packet.header.sequence_number = sequence_number;
+        packet.header.timestamp = timestamp;
+        packet
+    }
+
+    #[test]
+    fn padding_between_frames_is_not_taken_for_lost_media() {
+        // A forwarding unit probing for bandwidth pads after every frame, with timestamps of the padding's own.
+        let mut assembler = FrameAssembler::new(VideoCodec::Vp9);
+        let mut packets = Vec::new();
+        let mut sequence_number = 65_500u16;
+        for frame in 0..40u32 {
+            packets.push(vp9_packet(sequence_number, frame * 3000, frame == 0, 0));
+            packets.push(padding_packet(sequence_number.wrapping_add(1), frame * 3000 + 1000));
+            packets.push(padding_packet(sequence_number.wrapping_add(2), frame * 3000 + 2000));
+            sequence_number = sequence_number.wrapping_add(3);
+        }
+        let frames = push_all(&mut assembler, packets);
+        // The last frame waits for the packet after it.
+        assert_eq!(frames.len(), 39);
+        assert!(frames[0].is_key_frame);
+        assert!(!assembler.is_waiting_for_key_frame());
+    }
+
+    #[test]
+    fn padding_that_arrives_out_of_order_is_still_left_out() {
+        let mut assembler = FrameAssembler::new(VideoCodec::Vp9);
+        let frames = push_all(
+            &mut assembler,
+            vec![
+                vp9_packet(1, 3000, true, 0),
+                padding_packet(3, 4000),
+                padding_packet(2, 4000),
+                padding_packet(3, 4000),
+                vp9_packet(4, 6000, false, 0),
+                vp9_packet(5, 9000, false, 0),
+            ],
+        );
+        assert_eq!(frames.len(), 2);
+        assert!(!assembler.is_waiting_for_key_frame());
+    }
+
+    #[test]
+    fn padding_and_media_older_than_the_remembered_padding_are_passed_over() {
+        let history = u16::try_from(usize::from(MAX_LATE_PACKETS) * 4).unwrap();
+        let mut padding = PaddingRemover::default();
+        assert_eq!(padding.without_padding(100), Some(100));
+        // One more than is remembered, so the padding at 102 is forgotten and only counted.
+        for sequence_number in 102..=102 + history {
+            padding.note_padding(sequence_number);
+        }
+
+        // A repeat of the forgotten padding is not counted again.
+        padding.note_padding(102);
+        // Media from before the forgotten padding can't be numbered, since the padding ahead of it can't be told
+        // from the padding behind it.
+        assert_eq!(padding.without_padding(101), None);
+        // The media at 101 never came as far as this can tell, so its number is left for it.
+        assert_eq!(padding.without_padding(103 + history), Some(102));
     }
 
     fn vp8_packet(sequence_number: u16, timestamp: u32, start: bool, marker: bool, first_byte: u8) -> Packet {

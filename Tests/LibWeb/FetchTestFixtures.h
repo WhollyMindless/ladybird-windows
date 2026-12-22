@@ -34,6 +34,7 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 
 namespace FetchTest {
@@ -247,6 +248,7 @@ private:
                     [&](ResolveRedirect::Abandon) { return ByteString::formatted("abandon redirect of {}", fetch(resolve.fetch_id)); });
             },
             [&](ResolveNetworkInterception const& resolve) { return ByteString::formatted("resolve network interception {}", fetch(resolve.fetch_id)); },
+            [&](ResolveHandleFetch const& resolve) { return ByteString::formatted("resolve handle fetch {}", fetch(resolve.fetch_id)); },
             [&](PreloadResponseResolved const& resolved) { return ByteString::formatted("preload response resolved {}", fetch(resolved.fetch_id)); },
             [](TransportControl const& control) { return describe_transport_control(control.operation, control.transport_id); },
             [](NavigationBodyAdopted const&) { return ByteString { "navigation body adopted"sv }; },
@@ -273,7 +275,7 @@ inline void run_tasks_until(GC::Heap& heap, GC::Ref<GC::Function<bool()>> condit
 struct FetchHarness {
     FetchHarness()
         : document(create_test_document())
-        , realm(document->relevant_settings_object().realm())
+        , settings(document->relevant_settings_object())
     {
         // Each case has an event loop of its own, which the window agent's fetches have to run on.
         auto& agent = Web::HTML::surrounding_agent();
@@ -287,6 +289,7 @@ struct FetchHarness {
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), move(engine));
@@ -301,6 +304,7 @@ struct FetchHarness {
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         auto recording_engine = make<CommandRecordingEngine>(commands, NonnullRefPtr { *agent.fetch_executor }, records_gone, handed_over);
@@ -328,6 +332,7 @@ struct FetchHarness {
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<StartRecordingEngine>(started, move(destination)));
@@ -372,53 +377,53 @@ struct FetchHarness {
     {
         auto& settings = (from_document ? *from_document : *document).relevant_settings_object();
         request.set_client(settings.address());
-        Web::HTML::TemporaryExecutionContext execution_context { settings.realm(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        return Web::Fetch::Fetching::fetch(settings.realm(), request, algorithms);
+        Web::HTML::TemporaryExecutionContext execution_context { settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        return Web::Fetch::Fetching::fetch(settings, request, algorithms);
     }
 
     // Fetches as a navigation does: on a parallel queue, with a transfer lease on each response's body.
     GC::Ref<Web::Fetch::Infrastructure::FetchController> fetch_as_a_navigation(Web::Fetch::Infrastructure::Request& request, Web::Fetch::Infrastructure::FetchAlgorithms::Input input) const
     {
-        Web::HTML::TemporaryExecutionContext execution_context { *realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        Web::HTML::TemporaryExecutionContext execution_context { *settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         auto algorithms = Web::Fetch::Infrastructure::FetchAlgorithms::create(move(input));
-        return Web::Fetch::Fetching::fetch(*realm, request, algorithms, Web::Fetch::Fetching::UseParallelQueue::Yes, Web::Fetch::Fetching::CreateResponseBodyTransferLease::Yes);
+        return Web::Fetch::Fetching::fetch(*settings, request, algorithms, Web::Fetch::Fetching::UseParallelQueue::Yes, Web::Fetch::Fetching::CreateResponseBodyTransferLease::Yes);
     }
 
     void with_execution_context(Function<void()> steps) const
     {
-        Web::HTML::TemporaryExecutionContext execution_context { *realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        Web::HTML::TemporaryExecutionContext execution_context { *settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         steps();
     }
 
     // The event loop runs no task while the handle lives.
     Web::HTML::EventLoop::PauseHandle pause_event_loop() const
     {
-        Web::HTML::TemporaryExecutionContext execution_context { *realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        Web::HTML::TemporaryExecutionContext execution_context { *settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         return Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
     }
 
     // Runs the fetch's steps and the tasks they queue until the condition holds, or for the given time.
     void run_tasks_until(GC::Ref<GC::Function<bool()>> condition, AK::Duration timeout = AK::Duration::from_seconds(10)) const
     {
-        FetchTest::run_tasks_until(realm->heap(), condition, timeout);
+        FetchTest::run_tasks_until(GC::Heap::the(), condition, timeout);
     }
 
     void run_until_step(NonnullRefPtr<ReachedSteps> const& reached, StringView step) const
     {
         auto expected = ByteString { step };
-        run_tasks_until(GC::create_function(realm->heap(), GC::captures(reached, expected), [](auto& reached, auto& expected) { return reached->steps.contains_slow(expected); }));
+        run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(reached, expected), [](auto& reached, auto& expected) { return reached->steps.contains_slow(expected); }));
     }
 
     void run_until_responses(NonnullRefPtr<AlgorithmCalls> const& record, size_t count) const
     {
-        run_tasks_until(GC::create_function(realm->heap(), GC::captures(record, count), [](auto& record, auto& count) { return record->responses.size() == count; }));
+        run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(record, count), [](auto& record, auto& count) { return record->responses.size() == count; }));
         VERIFY(record->responses.size() == count);
     }
 
     // Runs everything for a while. What has not happened by then is taken not to happen.
     void settle(AK::Duration duration = AK::Duration::from_milliseconds(300)) const
     {
-        run_tasks_until(GC::create_function(realm->heap(), [] { return false; }), duration);
+        run_tasks_until(GC::create_function(GC::Heap::the(), [] { return false; }), duration);
     }
 
     // Runs the deferred invocations queued so far, then those that they queue.
@@ -428,18 +433,19 @@ struct FetchHarness {
         Core::deferred_invoke([reached] {
             Core::deferred_invoke([reached] { reached->marker_reached = true; });
         });
-        run_tasks_until(GC::create_function(realm->heap(), GC::captures(reached), [](auto& reached) { return reached->marker_reached; }));
+        run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(reached), [](auto& reached) { return reached->marker_reached; }));
     }
 
     GC::Ref<Web::DOM::Document> document;
-    GC::Ref<JS::Realm> realm;
+    GC::Ref<Web::HTML::EnvironmentSettingsObject> settings;
     NonnullRefPtr<ReachedSteps> records_gone { make_ref_counted<ReachedSteps>() };
     NonnullRefPtr<HandedOverResponses> handed_over { make_ref_counted<HandedOverResponses>() };
 };
 
 // What a RequestServer the test stands in for has been sent: each message, in the order it came, as
 // "start <id> <method> <path>", "stop <id>", "release lease <id>", or the message's name. A Known HSTS Host lookup is
-// not recorded, and is answered that the host is not known unless lookups are held.
+// not recorded, and is answered that the host is not known unless lookups are held. A lookup of an authentication
+// entry is not recorded either, and finds no entry unless lookups are held.
 struct RequestServerMessages : RefCounted<RequestServerMessages> {
     GC_HOLDS_NO_CELL_EDGES;
 
@@ -466,6 +472,15 @@ struct RequestServerMessages : RefCounted<RequestServerMessages> {
                     auto answer = MUST(Messages::RequestClient::LookedUpKnownHstsHost::static_encode(look_up.lookup_id(), false));
                     MUST(answer.transfer_message(*transport));
                 }
+            } else if (message_id == Messages::RequestServer::LookUpAuthenticationEntry::static_message_id()) {
+                auto const& look_up = static_cast<Messages::RequestServer::LookUpAuthenticationEntry&>(*message);
+                if (holds_authentication_entry_lookups) {
+                    held_authentication_entry_lookup_ids.append(look_up.lookup_id());
+                } else {
+                    auto answer = MUST(Messages::RequestClient::LookedUpAuthenticationEntry::static_encode(look_up.lookup_id(), {}));
+                    MUST(answer.transfer_message(*transport));
+                }
+                ++authentication_entry_lookup_count;
             } else if (message_id == Messages::RequestServer::ReleaseRequestTransferLease::static_message_id()) {
                 auto const& release = static_cast<Messages::RequestServer::ReleaseRequestTransferLease&>(*message);
                 messages.append(ByteString::formatted("release lease {}", release.source_request_id()));
@@ -478,6 +493,9 @@ struct RequestServerMessages : RefCounted<RequestServerMessages> {
     IPC::Transport* transport { nullptr };
     bool holds_known_hsts_host_lookups { false };
     Vector<u64> held_known_hsts_host_lookup_ids;
+    bool holds_authentication_entry_lookups { false };
+    Vector<u64> held_authentication_entry_lookup_ids;
+    size_t authentication_entry_lookup_count { 0 };
     Vector<ByteString> messages;
     Vector<u64> started_ids;
     Vector<ByteString> started_methods;
@@ -492,7 +510,7 @@ public:
     explicit StandInRequestServer(FetchHarness const& harness)
         : m_harness(harness)
     {
-        Web::ResourceLoader::initialize(harness.realm->heap());
+        Web::ResourceLoader::initialize(GC::Heap::the());
         auto pair = MUST(IPC::Transport::create_paired());
         m_client = make_ref_counted<Requests::RequestClient>(move(pair.local), 1);
         Web::ResourceLoader::the().set_client({}, *m_client);
@@ -515,7 +533,7 @@ public:
         wake_timer->start();
 
         auto expected = ByteString { method };
-        m_harness.run_tasks_until(GC::create_function(m_harness.realm->heap(), GC::captures(m_received, m_taken_count, expected), [](auto& received, auto& taken_count, auto& expected) {
+        m_harness.run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(m_received, m_taken_count, expected), [](auto& received, auto& taken_count, auto& expected) {
             received->read();
             for (size_t index = taken_count; index < received->started_methods.size(); ++index) {
                 if (received->started_methods[index] == expected)
@@ -539,7 +557,7 @@ public:
         wake_timer->start();
 
         auto expected = ByteString { message };
-        m_harness.run_tasks_until(GC::create_function(m_harness.realm->heap(), GC::captures(m_received, expected), [](auto& received, auto& expected) {
+        m_harness.run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(m_received, expected), [](auto& received, auto& expected) {
             received->read();
             return received->messages.contains_slow(expected);
         }));
@@ -551,11 +569,31 @@ public:
     {
         auto wake_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
         wake_timer->start();
-        m_harness.run_tasks_until(GC::create_function(m_harness.realm->heap(), GC::captures(m_received), [](auto& received) {
+        m_harness.run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(m_received), [](auto& received) {
             received->read();
             return !received->held_known_hsts_host_lookup_ids.is_empty();
         }));
         VERIFY(!m_received->held_known_hsts_host_lookup_ids.is_empty());
+    }
+
+    void wait_for_authentication_entry_lookup()
+    {
+        auto wake_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
+        wake_timer->start();
+        m_harness.run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(m_received), [](auto& received) {
+            received->read();
+            return received->authentication_entry_lookup_count > 0;
+        }));
+    }
+
+    void hold_authentication_entry_lookups() { m_received->holds_authentication_entry_lookups = true; }
+
+    void answer_authentication_entry_lookups()
+    {
+        m_received->read();
+        for (auto lookup_id : m_received->held_authentication_entry_lookup_ids)
+            send(MUST(Messages::RequestClient::LookedUpAuthenticationEntry::static_encode(lookup_id, {})));
+        m_received->held_authentication_entry_lookup_ids.clear();
     }
 
     void answer_known_hsts_host_lookups(bool is_known)
@@ -599,7 +637,7 @@ public:
 
     void send_headers(u64 request_id, u32 status_code, Vector<HTTP::Header> headers = {})
     {
-        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {})));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
     }
 
     void send_finished(u64 request_id, Requests::RequestTimingInfo timing_info = {}, Optional<Requests::NetworkError> network_error = {})

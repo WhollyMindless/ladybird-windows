@@ -18,9 +18,11 @@
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/NotificationBar.h>
+#include <UI/Qt/PageHost.h>
 #include <UI/Qt/PlainText.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WindowToolbar.h>
@@ -43,6 +45,7 @@ class QDragLeaveEvent;
 class QDragMoveEvent;
 class QDropEvent;
 class QEvent;
+class QHBoxLayout;
 class QIcon;
 class QLabel;
 class QMenu;
@@ -62,7 +65,8 @@ class ChromeHeaderButton;
 class LadybirdButton;
 
 class TabBarButton;
-class TabMicrophoneIndicator;
+class TabCaptureIndicator;
+class ExtensionSidePanel;
 class TabWidget;
 class WindowControlsReveal;
 
@@ -96,6 +100,7 @@ public:
     TabWidget* tab_widget() const { return m_tab_widget; }
     TabLayout tab_layout() const { return m_tab_layout; }
     void set_tab_layout(TabLayout);
+    void set_horizontal_tab_min_width_preset(WebView::HorizontalTabMinWidthPreset);
     // While collapsed vertical tabs only peek open on hover, the pinned tabs keep their rows, one tab each, rather than
     // forming the grid, so no tab moves out from under the pointer.
     void set_pinned_tabs_in_rows(bool);
@@ -114,11 +119,14 @@ public:
     void set_tab_audio_button(int index, TabBarButton*);
 
     void update_loading_ring_animation();
-    void update_microphone_indicators();
+    void update_capture_indicators();
+    int horizontal_pinned_tabs_width() const;
     // How far the end of the horizontal tabs is from where it settles, while tabs open and close.
     int horizontal_tabs_end_offset() const;
     // A horizontal tab that closes shrinks away as the others close the gap.
     void prepare_for_tab_removal(int index);
+
+    bool has_tab_at(QPoint const& position) const { return tab_index_at(position) >= 0; }
 
     int drop_index_at(QPoint const&) const;
     void update_drop_preview(QPoint const&);
@@ -165,7 +173,7 @@ private:
 
     Optional<int> dragged_tab_index() const;
     bool dragging_pinned_tab() const;
-    QRect incoming_drop_layout_rect(int position) const;
+    QRect incoming_drop_layout_rect(int position, int slot) const;
     int drop_slot_at(QPoint const&) const;
     void set_drop_slot(Optional<int>);
     void clear_drop_preview();
@@ -201,6 +209,7 @@ private:
         int count { 0 };
         int columns { 1 };
         int tile_width { 0 };
+        int row_pitch { 0 };
         int height { 0 };
         // While the sidebar opens or closes, the tiles move between their grid in the open sidebar, at 0, and the
         // collapsed sidebar's one column, at 1, whose rows are this wide.
@@ -236,13 +245,19 @@ private:
     };
     void set_tab_button(int index, TabBarButton* TabButtons::*, TabBarButton*);
     void update_tab_button_geometry();
-    TabMicrophoneIndicator* microphone_indicator(int index) const;
+    TabCaptureIndicator* capture_indicator(int index, WebView::CaptureDevice) const;
+    TabCaptureIndicator* microphone_indicator(int index) const { return capture_indicator(index, WebView::CaptureDevice::Microphone); }
+    TabCaptureIndicator* camera_indicator(int index) const { return capture_indicator(index, WebView::CaptureDevice::Camera); }
+    int capture_indicator_count(int index) const;
     int horizontal_tab_min_width(int index) const;
+    int horizontal_pinned_tab_width(int index) const;
     int horizontal_tab_share() const;
+    int horizontal_tab_min_width_from_preset(int available_width) const;
 
     QPointer<TabWidget> m_tab_widget;
 
     TabLayout m_tab_layout { TabLayout::Horizontal };
+    WebView::HorizontalTabMinWidthPreset m_horizontal_tab_min_width_preset { WebView::HorizontalTabMinWidthPreset::Small };
     bool m_pinned_tabs_in_rows { false };
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
     int m_available_width { 0 };
@@ -252,6 +267,8 @@ private:
     int m_hovered_tab_index { -1 };
     int m_hover_animation_tab_index { -1 };
     int m_scroll_offset { 0 };
+    class WheelScrollAnimation;
+    WheelScrollAnimation* m_wheel_scroll_animation { nullptr };
     qreal m_hover_progress { 0.0 };
     QVariantAnimation* m_hover_animation { nullptr };
 
@@ -287,7 +304,7 @@ private:
     int m_settled_tab_count { 0 };
 
     QVariantAnimation* m_loading_ring_animation { nullptr };
-    HashMap<Tab const*, TabMicrophoneIndicator*> m_microphone_indicators;
+    HashMap<WebView::CaptureDevice, HashMap<Tab const*, TabCaptureIndicator*>> m_capture_indicators;
     QIcon m_fallback_tab_icon;
     QHash<QString, QStaticText> m_tab_title_texts;
     // The tabs whose titles were too long to show in full when last painted.
@@ -337,6 +354,10 @@ public:
 
     Tab* tab(int index) const { return as<Tab>(m_stacked_widget->widget(index)); }
     void set_current_tab(Tab*);
+    // Has the page area show the page of a tab, or nothing. Until that page has a frame, the page area goes on
+    // showing the page it shows now, for a short time.
+    void show_page_of(Tab*);
+    PageHost const& page_host() const { return *m_page_host; }
 
     WindowToolbar& toolbar() const { return *m_toolbar; }
     BookmarksBar& bookmarks_bar() const { return m_bookmarks_bar->bar(); }
@@ -364,6 +385,9 @@ public:
     void update_window_button_icons();
     void set_vertical_tabs_enabled(bool);
     void set_everything_in_sidebar(bool);
+    QWidget& page_column() const { return *m_page_column; }
+    ExtensionSidePanel* extension_side_panel() const { return m_extension_side_panel; }
+    void set_extension_side_panel(ExtensionSidePanel*);
     void set_vertical_tabs_expanded(bool);
     void set_vertical_tabs_expand_on_hover(bool);
     Function<void()> on_vertical_tabs_toggle_requested;
@@ -387,6 +411,8 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
+    // A tab was added to the tab strip or taken out of it.
+    void tabs_changed();
 
 protected:
     virtual void dragEnterEvent(QDragEnterEvent*) override;
@@ -411,6 +437,7 @@ private:
     bool toolbar_is_in_sidebar() const;
     int vertical_tabs_header_spacing() const;
     int minimum_vertical_tabs_expanded_width() const;
+    int vertical_tabs_expanded_width() const;
 
     void rebuild_layout();
     void rebuild_layout_for_horizontal_tabs();
@@ -419,6 +446,7 @@ private:
     bool bookmarks_are_in_sidebar() const;
     void place_all_tabs_and_sidebar_toggle();
     void place_sidebar_toggle_in_corner();
+    int sidebar_first_footer_button_x() const;
     void place_toolbar_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
     bool slides_page_with_toggling_sidebar() const;
@@ -470,6 +498,12 @@ private:
     void size_hidden_pages_like_the_current_one();
 
     QStackedWidget* m_stacked_widget { nullptr };
+    QHBoxLayout* m_page_row { nullptr };
+    ExtensionSidePanel* m_extension_side_panel { nullptr };
+    // Covers the page area with the page of one of the tabs.
+    OwnPtr<PageHost> m_page_host;
+    void did_get_view_of(Tab&);
+    void forget_view_of(Tab&);
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
     bool m_show_all_tabs_button { true };
@@ -483,6 +517,8 @@ private:
     QWidget* m_ladybird_buttons { nullptr };
     ChromeHeaderButton* m_vertical_tabs_toggle_button { nullptr };
     bool m_show_sidebar_button { true };
+    // NB: The home button widens the navigation buttons that the open sidebar holds when everything is in it.
+    bool m_show_home_button { false };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };
     QToolButton* m_close_window_button { nullptr };
@@ -540,6 +576,7 @@ private:
     bool m_is_updating_chrome_style { false };
     bool m_tab_updates_deferred { false };
     int m_vertical_tabs_expanded_width { 0 };
+    int m_sidebar_footer_width { 0 };
     int m_vertical_tabs_resize_start_global_x { 0 };
     int m_vertical_tabs_resize_start_width { 0 };
 };
@@ -591,20 +628,22 @@ private:
     QVariantAnimation* m_reveal_animation { nullptr };
 };
 
-// Shows that a tab's page is using the microphone. It is not a control, so a press on it goes to the tab beneath.
+// Shows that a tab's page is capturing from a device, such as the microphone. It is not a control, so a press on it goes
+// to the tab beneath.
 // NB: It is a label so that assistive technology reads it as text.
-class TabMicrophoneIndicator final : public QLabel {
+class TabCaptureIndicator final : public QLabel {
     Q_OBJECT
 
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit TabMicrophoneIndicator(QWidget* parent);
+    TabCaptureIndicator(WebView::CaptureDevice, QWidget* parent);
     void set_placement(TabBarButton::Placement);
 
 private:
     virtual void paintEvent(QPaintEvent*) override;
 
+    ChromeIcon m_icon;
     TabBarButton::Placement m_placement { TabBarButton::Placement::Tab };
 };
 

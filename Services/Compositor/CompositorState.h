@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/DistinctNumeric.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
@@ -14,13 +15,12 @@
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <Compositor/AnimatedImage.h>
-#include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/ContextRasterTargets.h>
 #include <Compositor/Direct3DCompletionFence.h>
-#include <Compositor/DisplayListPlayerSkia.h>
 #include <Compositor/Forward.h>
 #include <Compositor/SkiaBackendContext.h>
+#include <Compositor/SkiaPainter.h>
 #include <Compositor/VSyncScheduler.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/Forward.h>
@@ -32,10 +32,7 @@
 #include <LibGfx/SharedImage.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/RawMessage.h>
-#include <LibMedia/Forward.h>
-#include <LibMedia/Sinks/DisplayingVideoSink.h>
-#include <LibMedia/VideoSinkHandle.h>
-#include <LibMediaCodecs/VideoFramePool.h>
+#include <LibIPC/TransportHandle.h>
 
 namespace Compositor {
 
@@ -58,22 +55,20 @@ public:
     void destroy_contexts_for_web_content_client(ConnectionFromWebContent&);
 
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context() const { return m_skia_backend_context; }
-    CanvasSurfaceRegistry& canvas_surface_registry() { return m_canvas_surface_registry; }
 
     void create_context(Web::CompositorContextId, Optional<u64> page_id, ConnectionFromWebContent&);
     void destroy_context(Web::CompositorContextId);
 
     [[nodiscard]] bool describe_display_list_fonts(Web::CompositorContextId, ReadonlySpan<Compositing::DisplayListFontDescription>, Compositing::RegisteredTypefaces const&);
     // The fonts and image frames that the display list of the next rasterization under the token draws, and the bitmap
-    // it is rasterized into. Answers false for a token in use, for more rasterizations than a client can have
-    // in flight, or for resources that a rasterization does not stage.
-    bool stage_rasterization(ConnectionFromWebContent&, u64 token, ReadonlySpan<Compositing::DisplayListFontDescription>, ReadonlySpan<Compositing::ImageFrameResourceId>, Compositing::RegisteredTypefaces const&, Gfx::ShareableBitmap target_bitmap);
-    void add_video_sink(ConnectionFromWebContent&, Media::VideoSinkHandle);
-    // For a presentation channel that arrives after the sinks did, or that replaces the one their edges were on.
-    void create_video_edges(ConnectionFromWebContent&);
-    void remove_video_sink(ConnectionFromWebContent&, Media::VideoSinkHandle);
-    void bring_video_sink_up_to_date(ConnectionFromWebContent&, Media::VideoSinkHandle, u64 token);
-    void on_video_sink_ready(ConnectionFromWebContent&, Media::VideoSinkHandle, NonnullRefPtr<Media::DisplayingVideoSink> const&);
+    // it is rasterized into, if it is not a snapshot. Answers false for a token in use, for more rasterizations than a
+    // client can have in flight, or for resources that a rasterization does not stage.
+    bool stage_rasterization(ConnectionFromWebContent&, u64 token, ReadonlySpan<Compositing::DisplayListFontDescription>, ReadonlySpan<Compositing::ImageFrameResourceId>, Compositing::RegisteredTypefaces const&, Optional<Gfx::ShareableBitmap> target_bitmap);
+    // The rect of the drag image that the client shows over the outermost context that the context is nested in, and the
+    // color of the pixel of its snapshot, if the snapshot has the pixel.
+    Optional<Gfx::FloatRect> drag_image_for_testing(ConnectionFromWebContent&, Web::CompositorContextId, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
+    // Hands the logic in Rust the end of the client's video presentation channel that shows its videos.
+    void connect_video_presentation(WebContentClientId, IPC::TransportHandle);
     void add_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, AnimatedImage::Description);
     void remove_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
     void start_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
@@ -85,31 +80,32 @@ public:
     AnimatedImage const* animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId) const;
     // The messages of WebContent and of a presentation that the scroll and input logic takes undecoded.
     IPC::RawMessage::OutcomeInRust handle_message_from_web_content(WebContentClientId, IPC::RawMessage&);
+    // Hands a message that is prepared on another thread over to that thread as it arrives, payload and all.
+    void prepare_message_from_web_content(WebContentClientId, IPC::RawMessage&);
+    // Whether the next message of the client can be handled yet: one prepared on another thread can once that is done.
+    bool is_web_content_message_ready(WebContentClientId, i32 message_id) const;
     IPC::RawMessage::OutcomeInRust handle_message_from_presentation(PresentationId, IPC::RawMessage&);
     IPC::RawMessage::OutcomeInRust handle_message_from_control(IPC::RawMessage&);
     IPC::RawMessage::OutcomeInRust handle_message_from_render_clock(WebContentClientId, IPC::RawMessage&);
+    void did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
-    // Paints once the video sinks that the screenshot draws have frames following their clocks, and tells the client.
-    void request_screenshot(ConnectionFromWebContent&, Web::CompositorContextId, Compositing::ScreenshotRequestId, Gfx::ShareableBitmap, Gfx::IntPoint origin);
+    // A screenshot for the Browser of a context of the client, which names the context and area once it has handed over
+    // their frames. The Browser is answered through on_screenshot_taken.
+    void request_screenshot(Compositing::ScreenshotRequestId, ConnectionFromWebContent& client);
     // Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
-    // it, and tells the requester once every one of them has handed over its frames, or gone away.
-    void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId, u64 request_id);
+    // it, and tells the client once every one of them has handed over its frames, or gone away. Only a screenshot that
+    // the Browser asked the client for, of a context the client owns, has them paint.
+    void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId);
+    void screenshot_frame_ready(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin);
+    void cancel_screenshot(Compositing::ScreenshotRequestId);
     void did_paint_contexts_for_screenshot(ConnectionFromWebContent& painter, u64 preparation_id);
+    Function<void(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>)> on_screenshot_taken;
     Optional<Gfx::ShareableBitmap> take_frame_snapshot(Web::CompositorContextId);
     void presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
 
-    struct PlaceholderCanvasAllocation {
-        Compositing::CanvasId canvas_id;
-        u64 secret { 0 };
-    };
-    PlaceholderCanvasAllocation allocate_placeholder_canvas(ConnectionFromWebContent&);
-    void release_placeholder_canvas(ConnectionFromWebContent&, Compositing::CanvasId);
-    void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, RefPtr<Gfx::PaintingSurface> source_surface, Gfx::IntSize, bool origin_clean);
-    struct PlaceholderCanvasPixels {
-        Gfx::ShareableBitmap pixels;
-        bool origin_clean { true };
-    };
-    PlaceholderCanvasPixels read_placeholder_canvas_pixels(ConnectionFromWebContent&, Compositing::CanvasId, Gfx::IntRect);
+    // The size of an image frame that the client registered, or none if it has not registered one under the id.
+    Optional<Gfx::IntSize> image_frame_size_for_capture(WebContentClientId, Compositing::ImageFrameResourceId) const;
+    Optional<Gfx::IntSize> read_image_frame_for_capture(WebContentClientId, Compositing::ImageFrameResourceId, Bytes pixels) const;
 
 private:
     CompositorState(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
@@ -124,10 +120,13 @@ private:
     public:
         AK_ALLOC_WITH_KMALLOC;
 
-        PresentedContext(ConnectionFromWebContent&, OwnedCanvasSurfaces);
+        PresentedContext(CompositorState const&, ConnectionFromWebContent&);
 
         ConnectionFromWebContent& web_content_client;
         ContextRasterTargets raster_targets;
+        // What a painting of the page of the context draws with, and what a painting of the overlays over it does.
+        DisplayListPainterResources page_painter_resources;
+        DisplayListPainterResources overlay_painter_resources;
     };
 
     PresentedContext* presented_context_if_present(Web::CompositorContextId);
@@ -138,9 +137,9 @@ private:
     // them calls back into that logic.
     static RustFFI::FfiCompositorCoreHost core_host(CompositorState&);
     static RustFFI::FfiRasterHost raster_host(CompositorState&);
-    static RustFFI::GpuBackend gpu_backend(RefPtr<Gfx::SkiaBackendContext> const&);
-    Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::PaintingResources, bool allows_lcd_text);
-    void end_painting();
+    // Makes the painter of a painting, which lives until the painting ends.
+    Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::TargetState const&, RustFFI::PaintingResources, bool allows_lcd_text, float gain_map_headroom);
+    static void end_painting(void* painter);
     bool create_store(Web::CompositorContextId, RustFFI::StoreKind, Gfx::IntSize, RustFFI::FfiNewStore&);
     void publish_stores(PresentationId, Web::CompositorContextId, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images);
     void retire_published_stores(PresentationId, Web::CompositorContextId, ReadonlySpan<i32> bitmap_ids);
@@ -150,12 +149,10 @@ private:
     struct StagedRasterization;
     StagedRasterization* staged_rasterization(WebContentClientId, u64 token);
     bool staged_rasterization_has_resources(WebContentClientId, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids);
-    bool begin_staged_rasterization(WebContentClientId, u64 token, Compositing::RustFFI::FfiRasterPainter&);
+    bool begin_staged_rasterization(WebContentClientId, u64 token, Gfx::PaintingSurface* snapshot, Compositing::RustFFI::FfiRasterPainter&);
     void finish_staged_rasterization(WebContentClientId, u64 token);
     CanvasHost& canvas_host_of(WebContentClientId);
-    void begin_canvas_2d_painting(WebContentClientId, Compositing::CanvasId, RustFFI::FfiCanvas2DPainter&);
-    bool end_canvas_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu();
-    void report_live_content(Web::CompositorContextId, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*));
+    void report_image_frame_contents(Web::CompositorContextId, void* receiver, void (*receive)(void*, ReadonlySpan<RustFFI::FfiImageFrameContent>));
     bool window_server_gpu_device(RustFFI::FfiWindowServerGpuDevice&);
     Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
     void finish_gpu_work();
@@ -167,17 +164,6 @@ private:
     void check_gpu_completions();
 
     VSyncScheduler& vsync_scheduler_for_display(Optional<u64> display_id);
-    void set_maximum_display_refresh_rate(double);
-    void present_contexts_drawing_video_sink(ConnectionFromWebContent&, Media::VideoSinkHandle);
-    enum class VideoSinkUpdateResult : u8 {
-        NoUnpaintedSinkRequiresUpdates,
-        UnpaintedSinkRequiresUpdates,
-    };
-    VideoSinkUpdateResult update_all_video_sinks();
-    bool context_video_sinks_require_updates(Web::CompositorContextId);
-    void update_unpainted_video_sinks();
-    void schedule_unpainted_video_updates();
-    int unpainted_video_update_interval_ms() const;
 
     HashMap<Web::CompositorContextId, NonnullOwnPtr<PresentedContext>> m_presented_contexts;
 
@@ -193,18 +179,31 @@ private:
         DrawnFonts fonts;
         DrawnImageFrames image_frames;
         DisplayListRasterCache raster_cache;
-        Optional<OwnedCanvasSurfaces> canvas_surfaces;
         Gfx::ShareableBitmap target_bitmap;
         RefPtr<Gfx::PaintingSurface> target_surface;
-        // Rasters on the CPU, so the pixels match a raster of the same list in any other process.
-        OwnPtr<DisplayListPlayerSkia> player;
+        // The painter is there while the target is painted into. It rasters a bitmap on the CPU, so the pixels match a
+        // raster of the same list in any other process.
+        Optional<DisplayListPainterResources> painter_resources;
+        OwnPtr<SkiaPainter> painter;
     };
     HashMap<WebContentClientId, HashMap<u64, NonnullOwnPtr<StagedRasterization>>> m_staged_rasterizations;
 
     // A screenshot whose context has descendants in other processes, which waits for those processes to paint them.
+    // The context and area of a screenshot, as named by the client the Browser asked for it.
+    struct ScreenshotFrame {
+        WebContentClientId client;
+        Compositing::ScreenshotRequestId request_id;
+        Web::CompositorContextId context_id;
+        Gfx::IntSize size;
+        Gfx::IntPoint origin;
+    };
+    void take_screenshot_of_frame(ScreenshotFrame);
+    void finish_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
+    // The screenshots waiting for their clients to name their frames.
+    HashMap<Compositing::ScreenshotRequestId, WebContentClientId> m_requested_screenshots;
     struct ScreenshotPreparation {
         WebContentClientId requester;
-        u64 request_id { 0 };
+        Compositing::ScreenshotRequestId request_id;
         HashTable<WebContentClientId> awaited_painters;
         RefPtr<Core::Timer> deadline;
     };
@@ -217,13 +216,7 @@ private:
     HashMap<u64, NonnullRefPtr<Core::Timer>> m_timers;
 
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
-    CanvasSurfaceRegistry m_canvas_surface_registry;
-    CanvasHost* m_canvas_host_painting_2d_context { nullptr };
-    // A context nested in another is painted while the frame of the other is, by a player of its own.
-    Vector<NonnullOwnPtr<DisplayListPlayerSkia>> m_display_list_players;
-    size_t m_painting_depth { 0 };
     HashMap<Optional<u64>, OwnPtr<VSyncScheduler>> m_vsync_schedulers_by_display;
-    double m_maximum_display_refresh_rate { 60.0 };
     HashTable<u64> m_gpu_work_in_flight;
     u64 m_next_gpu_work_token { 1 };
     Optional<u64> m_frame_being_submitted;
@@ -232,55 +225,21 @@ private:
 #ifdef USE_DIRECTX
     OwnPtr<Direct3DCompletionFence> m_gpu_completion_fence;
 #endif
-    // The contexts that draw a video sink with a new frame, while the video sinks are updated for a display tick.
-    Vector<u64>* m_contexts_with_new_video_frames { nullptr };
 
     u64 m_next_presentation_id { 1 };
     HashMap<PresentationId, ConnectionFromPresentation*> m_presentations_by_id;
 
-    struct VideoSinkState {
-        RefPtr<Media::DisplayingVideoSink> sink;
-        bool requires_updates { false };
-        bool was_ticking { false };
-        bool published_frame_is_up_to_date { false };
-        // A client waits for one request at a time, so the request it waits for is the last one it made.
-        Optional<u64> up_to_date_request_token;
-    };
-    VideoSinkState* video_sink_state(ConnectionFromWebContent&, Media::VideoSinkHandle);
-    void video_sink_freshness_changed(ConnectionFromWebContent&, Media::VideoSinkHandle);
-    void publish_video_sink_freshness(ConnectionFromWebContent&, Media::VideoSinkHandle, VideoSinkState&);
-
-    struct ScreenshotSink {
-        WebContentClientId client;
-        Media::VideoSinkHandle handle;
-        bool was_asked_to_catch_up { false };
-        bool is_drawn { false };
-    };
     // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not.
     struct PendingScreenshot {
-        WebContentClientId requester;
-        Web::CompositorContextId context_id;
-        Compositing::ScreenshotRequestId request_id;
+        ScreenshotFrame frame;
         Gfx::ShareableBitmap target_bitmap;
-        Gfx::IntPoint origin;
-        Vector<ScreenshotSink> sinks;
         RefPtr<Core::Timer> deadline;
     };
-    void catch_up_newly_drawn_screenshot_sinks(PendingScreenshot&);
-    VideoSinkState* screenshot_sink_state(ScreenshotSink const&);
-    bool screenshot_sinks_have_caught_up(PendingScreenshot const&);
     void paint_screenshots_whose_sinks_have_caught_up();
     void paint_pending_screenshot(u64 screenshot_id);
     HashMap<u64, PendingScreenshot> m_pending_screenshots;
     bool m_screenshot_check_is_scheduled { false };
     u64 m_next_pending_screenshot_id { 1 };
-    // The frame that a video sink of the client shows now, which is null for a sink that the client does not have or
-    // that shows none.
-    RefPtr<Media::VideoFrame> current_video_frame(ConnectionFromWebContent&, Media::VideoSinkHandle);
-    static bool video_sink_updates_are_needed(VideoSinkState const&);
-    bool video_sink_is_painted_by_any_context(ConnectionFromWebContent*, Media::VideoSinkHandle) const;
-    void update_unpainted_video_update_scheduling();
-    HashMap<ConnectionFromWebContent*, HashMap<Media::VideoSinkHandle, VideoSinkState>> m_video_sink_states;
 
     AnimatedImage* animated_image_mutable(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
     AnimatedImage* animated_image_with_session(ConnectionFromWebContent&, i64 session_id);
@@ -292,17 +251,13 @@ private:
     void schedule_animated_image_update(AK::Duration delay);
     HashMap<ConnectionFromWebContent*, HashMap<u64, NonnullOwnPtr<AnimatedImage>>> m_animated_images;
     RefPtr<Core::Timer> m_animated_image_update_timer;
-    RefPtr<Core::Timer> m_unpainted_video_update_timer;
 
-    struct PlaceholderCanvas {
-        ConnectionFromWebContent* owner { nullptr };
-        u64 secret { 0 };
-        PresentableSurfacePool presented_surfaces;
-        RefPtr<Gfx::PaintingSurface> surface;
-        Optional<Gfx::IntSize> size;
-        bool origin_clean { true };
-    };
-    HashMap<Compositing::CanvasId, PlaceholderCanvas> m_placeholder_canvases;
+    RefPtr<Compositing::RegisteredImageFrame> registered_image_frame_of(WebContentClientId, Compositing::ImageFrameResourceId) const;
+
+    // What the threads that prepare the messages of WebContent wake the event loop through, to have it resume the
+    // connection a message was prepared for.
+    class ClientWorkQueueWake;
+    NonnullRefPtr<ClientWorkQueueWake> m_client_work_queue_wake;
 
     // The logic of the compositor, which is Rust (compositor_core): the contexts, their scrolling and input, and when and
     // what of their frames is painted and presented. It is never entered while one of its own calls runs.

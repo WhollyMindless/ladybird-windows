@@ -1,6 +1,7 @@
 ladybird_test_suite(AK)
 
 set(AK_TEST_SOURCES
+    TestAddOnlyAtomicSet.cpp
     TestAllOf.cpp
     TestAnyOf.cpp
     TestArray.cpp
@@ -55,7 +56,6 @@ set(AK_TEST_SOURCES
     TestQueue.cpp
     TestQuickSort.cpp
     TestRandom.cpp
-    TestRedBlackTree.cpp
     TestRefPtr.cpp
     TestSaturatingMath.cpp
     TestSeqLock.cpp
@@ -63,6 +63,7 @@ set(AK_TEST_SOURCES
     TestSourceGenerator.cpp
     TestSourceLocation.cpp
     TestSpan.cpp
+    TestStackUnwinder.cpp
     TestStdLibExtras.cpp
     TestString.cpp
     TestStringConversions.cpp
@@ -74,7 +75,6 @@ set(AK_TEST_SOURCES
     TestTuple.cpp
     TestTypedTransfer.cpp
     TestTypeTraits.cpp
-    TestUFixedBigInt.cpp
     TestUtf16FlyString.cpp
     TestUtf16String.cpp
     TestUtf16StringBuilder.cpp
@@ -106,4 +106,11 @@ if (APPLE)
 
     ladybird_test(TestFunctionObjC.mm AK NAME TestFunctionObjCArc)
     target_compile_options(TestFunctionObjCArc PRIVATE -fobjc-arc)
+endif()
+
+if (ENABLE_ALLOCATION_TRACING)
+    add_executable(TestAllocationTraceChild AllocationTraceChild.cpp)
+    target_link_libraries(TestAllocationTraceChild PRIVATE AK)
+    add_dependencies(TestAK TestAllocationTraceChild allocation-replay)
+    ladybird_python_test(test-allocation-trace.py ARGS "$<TARGET_FILE:TestAllocationTraceChild>" "$<TARGET_FILE:allocation-replay>")
 endif()

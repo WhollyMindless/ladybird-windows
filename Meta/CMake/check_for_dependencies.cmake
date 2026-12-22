@@ -6,8 +6,6 @@ if (NOT WIN32 AND NOT ANDROID)
     pkg_check_modules(LIBEDIT REQUIRED IMPORTED_TARGET libedit)
 endif()
 
-find_package(mimalloc CONFIG REQUIRED)
-
 # AK dependencies
 find_package(Backtrace)
 find_package(cpptrace CONFIG)
@@ -23,6 +21,18 @@ find_package(LIBAVIF REQUIRED)
 find_package(PDFJS QUIET)
 find_package(WebP REQUIRED)
 find_path(WUFFS_INCLUDE_DIR NAMES wuffs/wuffs-v0.3.c REQUIRED)
+
+# CameraServer dependencies
+find_package(libyuv CONFIG)
+if (NOT libyuv_FOUND)
+    find_path(LIBYUV_INCLUDE_DIR libyuv.h REQUIRED)
+    find_library(LIBYUV_LIBRARY yuv REQUIRED)
+    add_library(yuv UNKNOWN IMPORTED)
+    set_target_properties(yuv PROPERTIES
+        IMPORTED_LOCATION "${LIBYUV_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${LIBYUV_INCLUDE_DIR}"
+    )
+endif()
 
 # TODO: Figure out if we can do this the same way on all platforms
 if (NOT ANDROID)
@@ -137,10 +147,6 @@ else()
     set(ANGLE_TARGETS PkgConfig::angle)
 endif()
 
-if (WIN32)
-    find_package(pthread REQUIRED)
-endif()
-
 find_package(Git REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -188,8 +194,7 @@ if (WIN32)
         set(HAS_DIRECTX ON CACHE BOOL "" FORCE)
         add_cxx_compile_definitions(USE_DIRECTX=1)
     else()
-        set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
-        message(WARNING "Skia was not built with Direct3D support; Windows GPU painting will be disabled")
+        message(FATAL_ERROR "Skia must be built with Direct3D support, which GPU painting and hardware video decoding on Windows need")
     endif()
 else()
     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
@@ -197,6 +202,10 @@ endif()
 
 if (ENABLE_GUI_TARGETS AND NOT ANDROID)
     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+    if (LINUX)
+        list(APPEND LADYBIRD_QT_COMPONENTS DBus)
+    endif()
+
     if (NOT APPLE)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()

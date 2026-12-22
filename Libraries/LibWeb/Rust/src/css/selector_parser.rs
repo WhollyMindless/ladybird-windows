@@ -93,7 +93,7 @@ fn split_on_commas(mut values: Values<'_>) -> Vec<Values<'_>> {
 }
 
 fn is_css_wide_keyword(value: &[u16]) -> bool {
-    ["initial", "inherit", "unset", "revert", "revert-layer"]
+    ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"]
         .iter()
         .any(|keyword| ascii_eq(value, keyword))
 }
@@ -320,6 +320,7 @@ impl NameCache {
 }
 
 struct SelectorParser<'a> {
+    is_ua_style_sheet: bool,
     declared_namespaces: Option<&'a [TokenizerInput<'a>]>,
     name_cache: Option<&'a std::cell::RefCell<NameCache>>,
     pseudo_class_context: Vec<PseudoClassType>,
@@ -334,6 +335,7 @@ struct SelectorParser<'a> {
 impl<'a> SelectorParser<'a> {
     fn new(declared_namespaces: Option<&'a [TokenizerInput<'a>]>) -> Self {
         Self {
+            is_ua_style_sheet: false,
             declared_namespaces,
             name_cache: None,
             pseudo_class_context: Vec::new(),
@@ -503,10 +505,18 @@ impl<'a> SelectorParser<'a> {
                 pseudo_element_count += 1;
             }
         }
+        // https://drafts.csswg.org/css-shadow-1/#slotted-pseudo
+        // The ::slotted() pseudo-element can be followed by a tree-abiding pseudo-element, like ::slotted()::marker.
         if pseudo_element_count > 1
             && !(pseudo_element_count == 2
                 && pseudo_elements[0] == PseudoElementType::Part
                 && pseudo_elements[1] != PseudoElementType::Part)
+            && !(pseudo_element_count == 2
+                && pseudo_elements[0] == PseudoElementType::Slotted
+                && matches!(
+                    pseudo_elements[1],
+                    PseudoElementType::Before | PseudoElementType::After | PseudoElementType::Marker
+                ))
         {
             return Err(());
         }
@@ -807,6 +817,9 @@ impl<'a> SelectorParser<'a> {
             return Err(());
         }
         let (pseudo_class, function_values) = Self::pseudo_class_named(stream.next().ok_or(())?)?;
+        if pseudo_class == PseudoClassType::LibwebHtmlDocument && !self.is_ua_style_sheet {
+            return Err(());
+        }
         let Some(function_values) = function_values else {
             if !pseudo_class.metadata().is_valid_as_identifier {
                 return Err(());
@@ -987,6 +1000,15 @@ impl<'a> SelectorParser<'a> {
 
     #[inline(never)]
     fn parse_pseudo_element(&mut self, stream: &mut Values<'_>) -> Result<SimpleSelector, ()> {
+        // https://drafts.csswg.org/selectors-4/#logical-combination
+        // Pseudo-elements are not valid within :is(), :where(), :not() or :has(). In the forgiving lists of :is() and
+        // :where() that makes the selector an invalid item, which matches nothing and adds no specificity.
+        if matches!(
+            self.pseudo_class_context.last(),
+            Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not | PseudoClassType::Has)
+        ) {
+            return Err(());
+        }
         if !stream.next().is_some_and(|value| value.is_colon()) {
             return Err(());
         }
@@ -1052,6 +1074,16 @@ impl<'a> SelectorParser<'a> {
                     .iter()
                     .map(|identifier| self.name(identifier.units()))
                     .collect(),
+                PseudoElementValue::TransitionName(argument) => {
+                    let name = match &argument.name {
+                        Some(TransitionNameSelector::Name(name)) => Some(name),
+                        _ => None,
+                    };
+                    name.into_iter()
+                        .chain(&argument.classes)
+                        .map(|identifier| self.name(identifier.units()))
+                        .collect()
+                }
                 _ => Box::new([]),
             },
             value,
@@ -1312,6 +1344,7 @@ pub(crate) fn parse_selector_list<'a>(
         declared_namespaces,
         selector_type,
         parsing_mode,
+        false,
     )
 }
 
@@ -1321,8 +1354,10 @@ fn parse_selector_list_with_mode(
     declared_namespaces: &[TokenizerInput<'_>],
     selector_type: SelectorType,
     parsing_mode: SelectorParsingMode,
+    is_ua_style_sheet: bool,
 ) -> Result<ParsedSelectorTree, ()> {
     let mut parser = SelectorParser::new(Some(declared_namespaces));
+    parser.is_ua_style_sheet = is_ua_style_sheet;
     parser.name_cache = name_cache;
     let selectors = parser.parse_selectors(values, selector_type, parsing_mode)?;
     Ok(ParsedSelectorTree {
@@ -1357,6 +1392,7 @@ pub(crate) fn parse_selector_list_of_rows(
     source: TokenizerInput<'_>,
     declared_namespaces: &[TokenizerInput<'_>],
     selector_type: SelectorType,
+    is_ua_style_sheet: bool,
 ) -> Result<ParsedSelectorTree, ()> {
     // NB: The whitespace before a rule is not part of its prelude.
     parse_selector_list_with_mode(
@@ -1365,6 +1401,7 @@ pub(crate) fn parse_selector_list_of_rows(
         declared_namespaces,
         selector_type,
         SelectorParsingMode::Standard,
+        is_ua_style_sheet,
     )
 }
 
@@ -1632,7 +1669,7 @@ pub(crate) unsafe fn parse_selector_list_from_ffi(
 pub struct FfiParsedPseudoElement {
     pub selector: *mut RustSelector,
     pub pseudo_element: u8,
-    pub highlight_name: usize,
+    pub name_argument: usize,
 }
 
 /// Parses the restricted pseudo-element syntax accepted by `getComputedStyle()` and animation APIs.
@@ -1644,7 +1681,7 @@ pub extern "C" fn rust_selector_parse_pseudo_element(
     let failure = FfiParsedPseudoElement {
         selector: std::ptr::null_mut(),
         pseudo_element: u8::MAX,
-        highlight_name: 0,
+        name_argument: 0,
     };
     let Some(input) = input.units() else {
         return failure;
@@ -1652,13 +1689,13 @@ pub extern "C" fn rust_selector_parse_pseudo_element(
     let Ok((selector, pseudo_element)) = parse_pseudo_element_selector(input, for_computed_style) else {
         return failure;
     };
-    let highlight_name = selector.view().target_highlight_name_text().map_or(0, |name| {
+    let name_argument = selector.view().target_name_argument_text().map_or(0, |name| {
         std::mem::ManuallyDrop::new(RetainedUtf16FlyString::from_utf16(name)).raw()
     });
     FfiParsedPseudoElement {
         selector: Box::into_raw(Box::new(RustSelector { selector })),
         pseudo_element: pseudo_element as u8,
-        highlight_name,
+        name_argument,
     }
 }
 

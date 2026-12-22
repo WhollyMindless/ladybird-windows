@@ -12,6 +12,7 @@ use core::ffi::{CStr, c_void};
 use libcompositing_rust::display_list::commands::{CanvasId, VideoSinkHandle};
 use libcompositing_rust::webgl::ImageSource;
 use libcompositing_rust::webgl::texture_upload::ExportFormat;
+use libcore_rust::anonymous_buffer::{SharedMemoryMapping, WritableSharedMemoryMapping};
 use libgfx_rust::{IntRect, IntSize};
 
 use crate::host::WebContentClientId;
@@ -21,12 +22,16 @@ use crate::host::WebContentClientId;
 pub struct DefaultBuffers {
     pub framebuffer: u32,
     pub renderbuffer: u32,
+    /// The framebuffer that a multisampled default framebuffer is resolved into, or 0 without multisampling.
+    pub resolve_framebuffer: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ContextOptions {
     pub webgl2: bool,
+    pub alpha: bool,
+    pub premultiplied_alpha: bool,
     pub depth: bool,
     pub stencil: bool,
     pub antialias: bool,
@@ -47,7 +52,6 @@ pub struct ImageConversion {
     pub export_format: ExportFormat,
     pub flip_y: bool,
     pub premultiply_alpha: bool,
-    pub target_size: Option<IntSize>,
 }
 
 pub enum ImageConversionOutcome<P> {
@@ -58,8 +62,8 @@ pub enum ImageConversionOutcome<P> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub struct VideoFrameCopy {
-    /// The part of the frame to copy, from its top left.
+pub struct ImageCopy {
+    /// The part of the image to copy, from its top left.
     pub source_size: IntSize,
     pub size: IntSize,
     pub target: u32,
@@ -70,13 +74,28 @@ pub struct VideoFrameCopy {
     pub premultiply_alpha: bool,
 }
 
-/// Shared memory that WebContent writes into while the Compositor reads it, so no Rust reference may cover it.
+/// Shared memory that another process may use while the Compositor does, so no Rust reference may cover it.
 pub trait MappedMemory {
     fn as_mut_ptr(&self) -> *mut u8;
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn fill_with_zeros(&self) {
+        // SAFETY: The mapping holds as many writable bytes.
+        unsafe { self.as_mut_ptr().write_bytes(0, self.len()) };
+    }
+}
+
+impl MappedMemory for WritableSharedMemoryMapping {
+    fn as_mut_ptr(&self) -> *mut u8 {
+        WritableSharedMemoryMapping::as_mut_ptr(self)
+    }
+
+    fn len(&self) -> usize {
+        SharedMemoryMapping::len(self)
     }
 }
 
@@ -93,7 +112,7 @@ impl MappedMemory for crate::raster_host::SharedMemory {
 pub trait WebGLHost {
     type Pixels: AsRef<[u8]>;
     type VideoFrame;
-    type VideoFrameImage;
+    type Image;
 
     /// The address of a GL function, or null.
     fn gl_proc_address(&self, name: &CStr) -> *const c_void;
@@ -103,6 +122,8 @@ pub trait WebGLHost {
     fn destroy_webgl_context(&self, client: WebContentClientId, canvas_id: CanvasId);
     /// Makes the GL context current, allocating its drawing buffer if it has to.
     fn make_webgl_context_current(&self, client: WebContentClientId, canvas_id: CanvasId) -> DefaultBuffers;
+    /// Resolves the multisampled default framebuffer of the GL context, which is current, into its resolve framebuffer.
+    fn resolve_webgl_drawing_buffer(&self, client: WebContentClientId, canvas_id: CanvasId);
     fn set_webgl_drawing_buffer_size(&self, client: WebContentClientId, canvas_id: CanvasId, size: IntSize);
     /// Makes what was drawn the content of the canvas, or the frame presented last where `show_presented_frame` asks for
     /// it and there is one.
@@ -136,13 +157,15 @@ pub trait WebGLHost {
         sink_handle: VideoSinkHandle,
         generation: u64,
     ) -> Option<(Self::VideoFrame, IntSize)>;
-    fn video_frame_image(&self, frame: &Self::VideoFrame) -> Option<Self::VideoFrameImage>;
-    fn copy_video_frame_image_into_bound_texture(
+    /// The content of the canvas of a 2D context of the client, with its size.
+    fn canvas_2d_image(&self, client: WebContentClientId, canvas_id: CanvasId) -> Option<(Self::Image, IntSize)>;
+    fn video_frame_image(&self, frame: &Self::VideoFrame) -> Option<Self::Image>;
+    fn copy_image_into_bound_texture(
         &self,
         client: WebContentClientId,
         canvas_id: CanvasId,
-        image: &Self::VideoFrameImage,
-        copy: VideoFrameCopy,
+        image: &Self::Image,
+        copy: ImageCopy,
     ) -> bool;
     fn convert_image_source(
         &self,

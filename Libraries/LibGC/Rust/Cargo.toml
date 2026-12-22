@@ -16,6 +16,7 @@ allocator = ["dep:ladybird_allocator"]
 ak = { path = "../../../AK/Rust" }
 crossbeam-deque = "0.8"
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
+liballocator = { path = "../../LibAllocator" }
 rustc-demangle = "0.1"
 
 [target.'cfg(unix)'.dependencies]
@@ -25,7 +26,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
 
 [build-dependencies]
-cbindgen = "0.29"
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
 
 [lints]
 workspace = true

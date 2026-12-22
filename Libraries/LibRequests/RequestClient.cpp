@@ -27,19 +27,24 @@ RequestClient::~RequestClient() = default;
 
 void RequestClient::die()
 {
-    for (auto& [id, request] : m_requests) {
+    auto requests = move(m_requests);
+    for (auto& [id, request] : requests) {
         if (request)
             request->did_finish({}, {}, {}, NetworkError::RequestServerDied);
     }
 
     auto websockets = move(m_websockets);
 
-    m_requests.clear();
     m_websockets.clear();
 
-    auto host_lookups = move(m_host_lookups);
-    for (auto& [id, on_resolved] : host_lookups)
-        on_resolved({});
+    fail_host_lookups();
+
+    auto authentication_entry_lookups = move(m_authentication_entry_lookups);
+    for (auto& [id, on_answer] : authentication_entry_lookups)
+        on_answer({});
+    auto prompts_for_credentials = move(m_prompts_for_credentials);
+    for (auto& [id, on_complete] : prompts_for_credentials)
+        on_complete({});
 
     for (auto& [id, websocket] : websockets) {
         auto ready_state = websocket->ready_state();
@@ -65,9 +70,16 @@ void RequestClient::die()
                 on_answer(true);
         });
     }
+
+    if (!m_authentication_entry_lookups.is_empty()) {
+        Core::deferred_invoke([authentication_entry_lookups = move(m_authentication_entry_lookups)]() mutable {
+            for (auto& [id, on_answer] : authentication_entry_lookups)
+                on_answer({});
+        });
+    }
 }
 
-RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL const& url, HTTP::Cookie::SameSiteContext same_site_context, Optional<HTTP::HeaderList const&> request_headers, ReadonlyBytes request_body, HTTP::CacheMode cache_mode, HTTP::Cookie::IncludeCredentials include_credentials, TransferLease transfer_lease, Optional<u32> address_selection_hint, CacheMissNotification cache_miss_notification, u64 originating_page_id, Optional<HTTP::NetworkIsolationKey> network_isolation_key)
+RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL const& url, HTTP::Cookie::SameSiteContext same_site_context, Optional<HTTP::HeaderList const&> request_headers, ReadonlyBytes request_body, HTTP::CacheMode cache_mode, HTTP::Cookie::IncludeCredentials include_credentials, TransferLease transfer_lease, Optional<u32> address_selection_hint, CacheMissNotification cache_miss_notification, u64 originating_page_id, Optional<HTTP::NetworkIsolationKey> network_isolation_key, StringView web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id, u64 web_request_chain_id, bool allows_http_authentication, Optional<u64> authentication_entry_id)
 {
     auto request_id = m_next_request_id++;
     auto headers = request_headers.map([](auto const& headers) { return headers.headers().span(); }).value_or({});
@@ -75,7 +87,7 @@ RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL 
     auto transfer_lease_key = transfer_lease == TransferLease::Yes
         ? Optional<RequestTransferLeaseKey> { { m_request_server_client_id, request_id } }
         : Optional<RequestTransferLeaseKey> {};
-    IPCProxy::async_start_request(request_id, method, url, headers, request_body, cache_mode, move(network_isolation_key), include_credentials, transfer_lease_key.has_value(), address_selection_hint, cache_miss_notification == CacheMissNotification::Yes, originating_page_id, same_site_context);
+    IPCProxy::async_start_request(request_id, method, url, headers, request_body, cache_mode, move(network_isolation_key), include_credentials, transfer_lease_key.has_value(), address_selection_hint, cache_miss_notification == CacheMissNotification::Yes, originating_page_id, same_site_context, web_request_type, move(web_request_document_url), web_request_document_namespace_id, web_request_document_local_id, web_request_chain_id, allows_http_authentication, authentication_entry_id);
     auto request = Request::create_from_id({}, *this, request_id, move(transfer_lease_key));
     m_requests.set(request_id, request);
     return request;
@@ -116,7 +128,7 @@ RefPtr<Request> RequestClient::import_request(ExportedRequest exported, Transfer
     return request;
 }
 
-bool RequestClient::stop_request(Badge<Request>, Request& request)
+bool RequestClient::stop_request(Badge<Request>, Request& request, StopReason reason)
 {
     auto stopped_request = m_requests.take(request.id());
     if (!stopped_request.has_value())
@@ -124,7 +136,7 @@ bool RequestClient::stop_request(Badge<Request>, Request& request)
 
     // This is sent asynchronously so that stopping a request whose RequestServer connection has been lost does not
     // crash on a synchronous send to a dead connection.
-    async_stop_request(request.id());
+    async_stop_request(request.id(), reason == StopReason::RedirectIsFollowed);
     return true;
 }
 
@@ -148,17 +160,31 @@ void RequestClient::ensure_connection(URL::URL const& url, RequestServer::CacheL
     async_ensure_connection(request_id, url, cache_level);
 }
 
-void RequestClient::resolve_host(ByteString const& host, Function<void(Vector<ByteString>)> on_resolved)
+void RequestClient::resolve_host(ByteString const& host, HostCacheUse cache_use, Function<void(Vector<ByteString>, ByteString)> on_resolved)
 {
     auto lookup_id = m_next_host_lookup_id++;
     m_host_lookups.set(lookup_id, move(on_resolved));
-    async_resolve_host(lookup_id, host);
+    async_resolve_host(lookup_id, host, cache_use == HostCacheUse::Only, cache_use == HostCacheUse::Bypass);
 }
 
-void RequestClient::host_resolved(u64 lookup_id, Vector<ByteString> addresses)
+void RequestClient::probe_host(ByteString const& host, Function<void(Vector<ByteString>, ByteString)> on_resolved)
+{
+    auto lookup_id = m_next_host_lookup_id++;
+    m_host_lookups.set(lookup_id, move(on_resolved));
+    async_probe_host(lookup_id, host);
+}
+
+void RequestClient::fail_host_lookups()
+{
+    auto host_lookups = move(m_host_lookups);
+    for (auto& [id, on_resolved] : host_lookups)
+        on_resolved({}, {});
+}
+
+void RequestClient::host_resolved(u64 lookup_id, Vector<ByteString> addresses, ByteString canonical_name)
 {
     if (auto on_resolved = m_host_lookups.take(lookup_id); on_resolved.has_value())
-        (*on_resolved)(move(addresses));
+        (*on_resolved)(move(addresses), move(canonical_name));
 }
 
 void RequestClient::look_up_known_hsts_host(String const& host, Function<void(bool is_known)> on_answer)
@@ -179,20 +205,67 @@ void RequestClient::looked_up_known_hsts_host(u64 lookup_id, bool is_known)
         (*on_answer)(is_known);
 }
 
+void RequestClient::look_up_authentication_entry(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer)
+{
+    if (!is_open()) {
+        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer({}); });
+        return;
+    }
+
+    auto lookup_id = m_next_authentication_entry_lookup_id++;
+    m_authentication_entry_lookups.set(lookup_id, move(on_answer));
+    async_look_up_authentication_entry(lookup_id, url, network_isolation_key, realm);
+}
+
+void RequestClient::looked_up_authentication_entry(u64 lookup_id, Optional<u64> entry_id)
+{
+    if (auto on_answer = m_authentication_entry_lookups.take(lookup_id); on_answer.has_value())
+        (*on_answer)(entry_id);
+}
+
+Function<void()> RequestClient::prompt_for_credentials(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete)
+{
+    auto prompt_id = m_next_prompt_for_credentials_id++;
+    m_prompts_for_credentials.set(prompt_id, move(on_complete));
+    if (is_open()) {
+        async_prompt_for_credentials(prompt_id, page_id, url, network_isolation_key, realm);
+    } else {
+        Core::deferred_invoke([self = NonnullRefPtr { *this }, prompt_id] {
+            self->prompted_for_credentials(prompt_id, {});
+        });
+    }
+
+    return [weak_this = make_weak_ptr<RequestClient>(), prompt_id] {
+        auto self = weak_this.strong_ref();
+        if (self && self->m_prompts_for_credentials.remove(prompt_id) && self->is_open())
+            self->async_close_prompt_for_credentials(prompt_id);
+    };
+}
+
+void RequestClient::prompted_for_credentials(u64 prompt_id, Optional<u64> entry_id)
+{
+    if (auto on_complete = m_prompts_for_credentials.take(prompt_id); on_complete.has_value())
+        (*on_complete)(entry_id);
+}
+
+void RequestClient::store_url_credentials(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& realm)
+{
+    if (is_open())
+        async_store_url_credentials(url, network_isolation_key, realm);
+}
+
 void RequestClient::request_requires_network(u64 request_id)
 {
-    if (auto request = m_requests.get(request_id); request.has_value()) {
-        if ((*request)->on_requires_network)
-            (*request)->on_requires_network();
-    }
+    RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
+    if (request && request->on_requires_network)
+        request->on_requires_network();
 }
 
 void RequestClient::request_upload_progress(u64 request_id, u64 bytes_sent)
 {
-    if (auto request = m_requests.get(request_id); request.has_value()) {
-        if ((*request)->on_upload_progress)
-            (*request)->on_upload_progress(bytes_sent);
-    }
+    RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
+    if (request && request->on_upload_progress)
+        request->on_upload_progress(bytes_sent);
 }
 
 // NB: RequestServer may send a message for a request that this client already let go of, as when it stops a request
@@ -211,8 +284,7 @@ void RequestClient::request_started(u64 request_id, IPC::File response_file)
         return;
     }
 
-    auto response_fd = response_file.take_fd();
-    request.value()->set_request_fd({}, response_fd);
+    request.value()->set_response_pipe({}, move(response_file));
 }
 
 void RequestClient::request_body_file_available(u64 request_id, IPC::File response_file, u64 offset, u64 size)
@@ -256,11 +328,11 @@ void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimi
         m_requests.remove(request_id);
 }
 
-void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version)
+void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
-        request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
+        request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version), redirected_by_extension);
     else if (is_unknown_request_id(request_id, m_next_request_id))
         warnln("Received headers for non-existent request {}", request_id);
 }
@@ -274,10 +346,10 @@ void RequestClient::request_transferred(u64 request_id)
     (*request)->did_transfer({});
 }
 
-RefPtr<WebSocket> RequestClient::websocket_connect(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials)
+RefPtr<WebSocket> RequestClient::websocket_connect(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials, StringView web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id)
 {
     auto websocket_id = m_next_websocket_id++;
-    IPCProxy::async_websocket_connect(websocket_id, url, network_isolation_key, origin, protocols, extensions, request_headers.headers(), originating_page_id, same_site_context, include_credentials);
+    IPCProxy::async_websocket_connect(websocket_id, url, network_isolation_key, origin, protocols, extensions, request_headers.headers(), originating_page_id, same_site_context, include_credentials, web_request_type, move(web_request_document_url), web_request_document_namespace_id, web_request_document_local_id);
     auto connection = WebSocket::create_from_id({}, *this, websocket_id);
     m_websockets.set(websocket_id, connection);
     return connection;

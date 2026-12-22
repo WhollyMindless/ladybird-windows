@@ -4,12 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/Site.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
+#include <LibWebView/CanonicalNavigable.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI.h>
@@ -42,11 +47,14 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
     , m_relevant_global_object(move(relevant_global_object))
     , m_active_sandboxing_flag_set(active_sandboxing_flag_set)
     , m_is_initial_about_blank(is_initial_about_blank)
+    , m_extension_load_serial(Extension::last_load_serial())
 {
     if (m_creation_url.scheme() == "about"sv && m_creation_url.path_segment_count() == 1) {
         if (auto page = WebUI::page_for_host(m_creation_url.path_segments().first()); page.has_value() && page->type != WebUI::PageType::Static)
             m_web_ui_host = MUST(String::from_utf8(page->host));
     }
+    if (!m_origin.is_opaque() && URL::is_extension_scheme(m_origin.scheme().value_or({})))
+        m_extension_uuid = m_origin.host().serialize();
 }
 
 CanonicalDocument::~CanonicalDocument() = default;
@@ -73,6 +81,57 @@ bool CanonicalDocument::is_top_level() const
     return &m_browsing_context->top_level_browsing_context() == m_browsing_context.ptr();
 }
 
+CanonicalNavigable* CanonicalDocument::navigable() const
+{
+    return m_navigable.ptr();
+}
+
+void CanonicalDocument::set_navigable(Badge<CanonicalNavigable>, CanonicalNavigable* navigable)
+{
+    m_navigable = navigable;
+}
+
+// https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#document-requests
+URL::Origin CanonicalDocument::site_for_cookies() const
+{
+    // NB: The URL of a document only changes to one of the same origin.
+    auto origin_for_cookies = [](CanonicalDocument const& document) {
+        if (has_flag(document.active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedOrigin))
+            return document.creation_url().origin();
+        return document.origin();
+    };
+
+    // NB: A document whose navigable is gone has no ancestors left to compare, and gets the stricter answer.
+    auto const* navigable = this->navigable();
+    if (!navigable)
+        return URL::Origin::create_opaque();
+
+    // NB: This document may be awaiting activation, and stands in for its navigable's active document.
+    auto active_document_of = [&](CanonicalNavigable const& item) -> CanonicalDocument const& {
+        return &item == navigable ? *this : item.active_document();
+    };
+
+    // 1. Let top-document be the active document in document's navigable's top-level traversable.
+    auto const& top_document = active_document_of(navigable->top_level_traversable());
+
+    // 2. Let top-origin be the origin of top-document's URI if top-document's sandboxed origin browsing context flag
+    //    is set, and top-document's origin otherwise.
+    auto top_origin = origin_for_cookies(top_document);
+
+    // 3. Let documents be a list consisting of the active documents of document's inclusive ancestor navigables.
+    // 4. For each item in documents:
+    for (auto const* ancestor = navigable; ancestor; ancestor = ancestor->parent()) {
+        // 1. Let origin be the origin of item's URI if item's sandboxed origin browsing context flag is set, and
+        //    item's origin otherwise.
+        // 2. If origin is not same-site with top-origin, return an origin set to an opaque origin.
+        if (!origin_for_cookies(active_document_of(*ancestor)).is_same_site(top_origin))
+            return URL::Origin::create_opaque();
+    }
+
+    // 5. Return top-origin.
+    return top_origin;
+}
+
 bool CanonicalDocument::may_share_a_process_with_tabs_of_its_origin() const
 {
     if (!is_top_level() || m_origin.is_opaque() || m_web_ui_host.has_value() || m_is_local_file_content)
@@ -97,19 +156,32 @@ void CanonicalDocument::set_host(RefPtr<WebContentPage> host)
         if (auto site = URL::Site::serialize_for_partitioning(m_origin); site.has_value())
             m_host->client().did_host_document_of_site(site.release_value());
         m_host->client().note_hosted_document(*this);
+    } else {
+        m_navigation_client = nullptr;
     }
 }
 
+void CanonicalDocument::set_navigation_client(RefPtr<PartitionedRequestServerClient> client)
+{
+    m_navigation_client = move(client);
+}
+
 // NB: Only a navigation the UI process admitted to a file: URL creates a document from one.
-void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore const* blob_url_store)
+void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore const* blob_url_store, URL::Origin const& resource_origin)
 {
     m_is_local_file_content = m_creation_url.scheme() == "file"sv
         || (m_creation_url.scheme() == "blob"sv
             && blob_url_store
-            && blob_url_store->is_entry_of_local_file_content(Utf16String::from_utf8(m_creation_url.serialize(URL::ExcludeFragment::Yes)), m_origin));
+            && blob_url_store->is_entry_of_local_file_content(Utf16String::from_utf8(m_creation_url.serialize(URL::ExcludeFragment::Yes)), resource_origin));
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+void CanonicalDocument::did_get_content_scripts(HashTable<u64> extensions_with_content_scripts)
+{
+    m_extension_load_serial = Extension::last_load_serial();
+    m_extensions_with_content_scripts = move(extensions_with_content_scripts);
+}
+
 void CanonicalDocument::make_active()
 {
     // 1. Let window be document's relevant global object.

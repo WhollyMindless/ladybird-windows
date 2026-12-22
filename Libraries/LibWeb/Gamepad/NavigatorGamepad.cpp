@@ -6,12 +6,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/TypeCasts.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibWeb/Gamepad/Gamepad.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
@@ -45,11 +41,12 @@ struct GamepadStateABI {
 
 extern "C" {
 // Defined in Bindings/Rust/src/gamepad/exports.rs.
-void web_rust_gamepad_handle_gamepad_connected(JSVM*, HTML::Window*, GamepadDescriptionABI const*);
-void web_rust_gamepad_handle_gamepad_updated(JSVM*, HTML::Window*, GamepadStateABI const*);
-void web_rust_gamepad_handle_gamepad_disconnected(JSVM*, HTML::Window*, GamepadHandle);
+void web_rust_gamepad_handle_gamepad_connected(HTML::Window*, GamepadDescriptionABI const*);
+void web_rust_gamepad_handle_gamepad_updated(HTML::Window*, GamepadStateABI const*);
+void web_rust_gamepad_handle_gamepad_disconnected(HTML::Window*, GamepadHandle);
 
 // Called by Bindings/Rust/src/gamepad/.
+void web_gamepad_check_for_connected_gamepads(HTML::Window*);
 void web_gamepad_did_start_using_gamepads(HTML::Window*);
 void web_gamepad_play_effect(HTML::Window*, GamepadHandle, u8 effect_type, u16 first_magnitude, u16 second_magnitude, u32 duration);
 void web_gamepad_stop_effects(HTML::Window*, GamepadHandle);
@@ -57,16 +54,6 @@ double web_gamepad_normalize_axis_value(i16 logical_value, i16 logical_minimum, 
 double web_gamepad_normalize_button_value(i16 logical_value, i16 logical_minimum, i16 logical_maximum);
 bool web_gamepad_is_button_pressed(i16 logical_value, i16 logical_minimum, i16 logical_maximum);
 bool web_gamepad_contains_gamepad_user_gesture(GamepadDescriptionABI const*, GamepadStateABI const*);
-}
-
-static JSVM* the_vm()
-{
-    return JS::HostABI::vm_to_abi(JS::VM::the());
-}
-
-static HTML::Window& navigator_window(NavigatorGamepadPartial& navigator)
-{
-    return as<HTML::Navigator>(navigator).window();
 }
 
 static Vector<GamepadInputDescriptorABI> input_descriptors_to_abi(Vector<GamepadInputDescriptor> const& inputs)
@@ -91,7 +78,7 @@ static Vector<GamepadInputDescriptor> input_descriptors_from_abi(ReadonlySpan<Ga
     return descriptors;
 }
 
-void NavigatorGamepadPartial::handle_gamepad_connected(GamepadDescription const& description)
+void handle_gamepad_connected(HTML::Window& window, GamepadDescription const& description)
 {
     auto axes = input_descriptors_to_abi(description.axes);
     auto buttons = input_descriptors_to_abi(description.buttons);
@@ -104,24 +91,24 @@ void NavigatorGamepadPartial::handle_gamepad_connected(GamepadDescription const&
         axes,
         buttons,
     };
-    web_rust_gamepad_handle_gamepad_connected(the_vm(), &navigator_window(*this), &description_abi);
+    web_rust_gamepad_handle_gamepad_connected(&window, &description_abi);
 }
 
-void NavigatorGamepadPartial::handle_gamepad_updated(Badge<EventHandler>, GamepadState const& state)
+void handle_gamepad_updated(HTML::Window& window, GamepadState const& state)
 {
     GamepadStateABI state_abi { state.handle, state.axis_values, state.button_values };
-    web_rust_gamepad_handle_gamepad_updated(the_vm(), &navigator_window(*this), &state_abi);
+    web_rust_gamepad_handle_gamepad_updated(&window, &state_abi);
 }
 
-void NavigatorGamepadPartial::handle_gamepad_disconnected(Badge<EventHandler>, GamepadHandle handle)
+void handle_gamepad_disconnected(HTML::Window& window, GamepadHandle handle)
 {
-    web_rust_gamepad_handle_gamepad_disconnected(the_vm(), &navigator_window(*this), handle);
+    web_rust_gamepad_handle_gamepad_disconnected(&window, handle);
 }
 
-void NavigatorGamepadPartial::check_for_connected_gamepads()
+void web_gamepad_check_for_connected_gamepads(HTML::Window* window)
 {
-    GamepadRegistry::the().for_each_connected_gamepad([this](GamepadDescription const& description) {
-        handle_gamepad_connected(description);
+    GamepadRegistry::the().for_each_connected_gamepad([window](GamepadDescription const& description) {
+        handle_gamepad_connected(*window, description);
     });
 }
 

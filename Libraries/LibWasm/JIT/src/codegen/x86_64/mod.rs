@@ -22,7 +22,7 @@ use crate::RuntimeInfo;
 use crate::asm::x86_64::{Assembler, BitwiseOp, BranchGroups, Cond, Precision, VexOperand};
 use crate::asm::{Address, Fpr, Gpr, Label, Width};
 use crate::convention::{self, Register};
-use crate::ir::{BlockId, FloatCondition, Func, IntCondition, NONE, Op, Type, Value};
+use crate::ir::{BlockId, FloatCondition, Func, IntCondition, Op, Type, Value};
 use crate::regalloc::{Allocation, Location, Move, NO_REGISTER, NO_SLOT};
 use libwasm_module::abi::{ExecutionContext, InstanceData};
 use std::mem::offset_of;
@@ -238,7 +238,7 @@ impl<'a> CodeGenerator<'a> {
         );
         let overflow = self.trap_label(libwasm_module::abi::TRAP_STACK_EXHAUSTED);
         self.asm.jcc(Cond::Below, overflow);
-        if crate::asm::x86_64::needs_stack_probes(below) {
+        if crate::asm::stack_probes::needs_stack_probes(below) {
             // NB: The frame's pages are touched before anything goes in them (see `Assembler::probe_stack()`).
             self.asm.mov_rr(Width::W64, context, SP);
             self.asm.probe_stack(context, SCRATCH, Some(below));
@@ -813,8 +813,8 @@ pub fn generate(
     allocation: &Allocation,
     runtime: &RuntimeInfo,
     stack_limit: u64,
+    _options: &crate::Options,
     memory: &mut crate::CodeMemory,
 ) -> Result<Generated, crate::CompileFailure> {
-    let _ = NONE;
     CodeGenerator::new(func, allocation, runtime, stack_limit, memory).generate()
 }

@@ -38,14 +38,6 @@ void RemoteWindow::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_navigable);
     visitor.visit(m_location);
-    visitor.visit(m_cross_origin_property_descriptor_map);
-}
-
-CrossOriginPropertyDescriptorMap& RemoteWindow::cross_origin_property_descriptor_map()
-{
-    if (!m_cross_origin_property_descriptor_map)
-        m_cross_origin_property_descriptor_map = heap().allocate<CrossOriginPropertyDescriptorMap>();
-    return *m_cross_origin_property_descriptor_map;
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigable
@@ -87,7 +79,7 @@ GC::Ref<Location> RemoteWindow::location()
 {
     // The Window object's location getter steps are to return this's Location object.
     if (!m_location)
-        m_location = GC::Heap::the().allocate<Location>(*this);
+        m_location = Location::create(*this);
     return *m_location;
 }
 
@@ -122,21 +114,17 @@ GC::Ptr<WindowProxy const> RemoteWindow::top() const
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-JS::Value RemoteWindow::opener() const
+GC::Ptr<WindowProxy> RemoteWindow::opener() const
 {
     // 1. Let current be this's browsing context.
     // 2. If current is null, then return null.
     auto navigable = this->navigable();
     if (!navigable)
-        return JS::js_null();
+        return nullptr;
 
     // 3. If current's opener browsing context is null, then return null.
-    auto opener_window_proxy = navigable->active_browsing_context_opener_window_proxy();
-    if (!opener_window_proxy)
-        return JS::js_null();
-
     // 4. Return current's opener browsing context's WindowProxy object.
-    return &opener_window_proxy->object();
+    return navigable->active_browsing_context_opener_window_proxy();
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent
@@ -229,9 +217,22 @@ void RemoteWindow::blur()
     // The Window blur() method steps are to do nothing.
 }
 
-extern "C" void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source);
+static Optional<EnvironmentId> environment_of_another_shown_document_same_origin_with(EnvironmentSettingsObject const& settings)
+{
+    for (auto& navigable : all_local_navigables()) {
+        auto document = navigable.active_document();
+        if (!document || navigable.is_in_a_destroyed_subtree() || !document->origin().is_same_origin(settings.origin()))
+            continue;
+        auto const& document_settings = document->relevant_settings_object();
+        if (document_settings.id != settings.id)
+            return document_settings.id;
+    }
+    return {};
+}
 
-void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source)
+extern "C" void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, WindowProxy* source);
+
+void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, WindowProxy* source)
 {
     Optional<CrossProcessId> source_navigable_id;
     // AD-HOC: The UI process takes the source only from a navigable this process hosts, so a source whose [[Window]] is
@@ -248,7 +249,7 @@ void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSet
         .serialize_with_transfer_result = move(*record),
         .target_origin = move(target_origin_value),
         .incumbent_settings_id = settings->id,
-        .source_origin = URL::RustIntegration::origin_from_ffi(*source_origin),
+        .same_origin_settings_id = environment_of_another_shown_document_same_origin_with(*settings),
         .source_navigable_id = source_navigable_id,
     };
     target->page().client().request_post_message_to_remote_navigable(*target, move(posted_message));

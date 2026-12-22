@@ -6,14 +6,11 @@
 
 //! ViewTimeline, https://drafts.csswg.org/scroll-animations-1/#viewtimeline
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Visitor};
 use libweb_rust::web_animations::{
-    PROPERTY_ID_VIEW_TIMELINE_INSET, StyleValue, TimelineDescription, TimelineRecordRef, ViewTimelineInsetEdgeValue,
-    ViewTimelineInsetValue, parse_property_value, style_value_as_host_ptr, style_value_from_host,
-    view_timeline_inset_has_relative_length,
+    PROPERTY_ID_VIEW_TIMELINE_INSET, TimelineDescription, TimelineRecordRef, ViewTimelineInsetEdgeValue,
+    ViewTimelineInsetValue, absolutize_style_value, parse_property_value, view_timeline_inset_has_relative_length,
 };
 
 use super::animation_timeline::{
@@ -23,14 +20,11 @@ use super::document_timeline::document_of_realm;
 use super::scroll_timeline::{ScrollAxis, ScrollTimeline};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_keyword_value::CSSKeywordValue;
 use crate::css::css_numeric_value::AnyCSSNumericValue;
 use crate::css::css_unit_value::CSSUnitValue;
-
-unsafe extern "C" {
-    fn web_animation_absolutize_style_value(document: *mut c_void, value: *const c_void) -> *const c_void;
-}
 
 /// The union (CSSNumericValue or CSSKeywordValue or DOMString) of the members of a sequence inset.
 #[derive(Clone)]
@@ -96,7 +90,11 @@ fn invalid_inset() -> Exception {
 }
 
 /// The inset the text parses as for the document, as a <'view-timeline-inset'> value.
-fn parse_inset(document: *mut c_void, text: &Utf16String) -> WebIdlResult<ViewTimelineInsetValue> {
+fn parse_inset(
+    cx: &BrandedCallContext<'_>,
+    document: &libweb_rust::dom::node::NodeCell,
+    text: &Utf16String,
+) -> WebIdlResult<ViewTimelineInsetValue> {
     let value = parse_property_value(PROPERTY_ID_VIEW_TIMELINE_INSET, text).ok_or_else(invalid_inset)?;
     // NB: Arbitrary substitution functions and CSS-wide keywords have nothing to substitute or inherit from here.
     // AD-HOC: Relative lengths are not allowed, see https://github.com/w3c/csswg-drafts/issues/13852
@@ -107,13 +105,7 @@ fn parse_inset(document: *mut c_void, text: &Utf16String) -> WebIdlResult<ViewTi
     {
         return Err(invalid_inset());
     }
-    // SAFETY: The document and the value are live, and the host hands over a reference to the absolutized value.
-    let computed: StyleValue = unsafe {
-        style_value_from_host(web_animation_absolutize_style_value(
-            document,
-            style_value_as_host_ptr(&value),
-        ))
-    };
+    let computed = absolutize_style_value(cx, document, &value);
     Ok(ViewTimelineInsetValue::from_computed_value(&computed))
 }
 
@@ -151,8 +143,10 @@ impl ViewTimeline {
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-viewtimeline
-    pub(crate) fn construct(cx: &mut CallContext, options: ViewTimelineOptions<'_>) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, options: ViewTimelineOptions<'_>) -> WebIdlResult<Ref<Self>> {
         let document = document_of_realm(cx.realm());
+        // SAFETY: The document of a Window is live, and a node.
+        let document_node = unsafe { document.cast::<libweb_rust::dom::node::NodeCell>().as_ref() };
 
         // 1. Let timeline be the new ViewTimeline object.
         // 2. Set the subject and axis properties of timeline to the corresponding values from options.
@@ -168,7 +162,7 @@ impl ViewTimeline {
         //    contains a CSSKeywordValue whose value is not "auto", throw a TypeError.
         let inset = match options.inset {
             DOMStringOrCSSNumericValueOrCSSKeywordValueOrDOMStringSequence::DOMString(string) => {
-                parse_inset(document.as_ptr(), &string)?
+                parse_inset(cx, document_node, &string)?
             }
             DOMStringOrCSSNumericValueOrCSSKeywordValueOrDOMStringSequence::Sequence(values) => {
                 if values.is_empty() || values.len() > 2 {
@@ -178,7 +172,7 @@ impl ViewTimeline {
                 for value in values.values().iter() {
                     edges.push(match value {
                         CSSNumericValueOrCSSKeywordValueOrDOMString::CSSNumericValue(numeric) => {
-                            parse_inset(document.as_ptr(), &numeric.to_css_string())?.into_start()
+                            parse_inset(cx, document_node, &numeric.to_css_string())?.into_start()
                         }
                         CSSNumericValueOrCSSKeywordValueOrDOMString::CSSKeywordValue(keyword) => {
                             parse_auto(&keyword.raw_value())?
@@ -208,13 +202,13 @@ impl ViewTimeline {
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-subject
-    pub(crate) fn subject(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn subject(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         let subject = self.record().subject().expect("a view timeline has a subject");
         Ok(element_wrapper(cx, subject))
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-startoffset
-    pub(crate) fn start_offset(&self, cx: &mut CallContext) -> WebIdlResult<AnyCSSNumericValue> {
+    pub(crate) fn start_offset(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<AnyCSSNumericValue> {
         // Represents the starting (0% progress) scroll position of the view progress timeline as a length offset (in
         // px) from the scroll origin.
         // Null when the timeline is inactive.
@@ -228,7 +222,7 @@ impl ViewTimeline {
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-endoffset
-    pub(crate) fn end_offset(&self, cx: &mut CallContext) -> WebIdlResult<AnyCSSNumericValue> {
+    pub(crate) fn end_offset(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<AnyCSSNumericValue> {
         // Represents the ending (100% progress) scroll position of the view progress timeline as a length offset (in
         // px) from the scroll origin.
         // Null when the timeline is inactive.

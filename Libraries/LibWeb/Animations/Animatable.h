@@ -15,6 +15,7 @@
 #include <LibWeb/Animations/RustFFI.h>
 #include <LibWeb/Bindings/Animatable.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Export.h>
 
 namespace Web::Animations {
@@ -63,10 +64,10 @@ private:
 };
 
 // https://drafts.csswg.org/web-animations-1/#animatable
+// OPTIMIZATION: DOM::Element is the only subclass, which this reaches with a static cast, so that this has no virtual
+//               functions, and adds no vtable pointer to every element.
 class WEB_API Animatable {
 public:
-    virtual ~Animatable();
-
     ElementAnimationList associated_animations_in_composite_order();
     ElementAnimationList associated_animations_unordered() const;
     void invalidate_associated_animation_composite_order();
@@ -105,7 +106,9 @@ public:
     bool has_existing_transitions(Optional<CSS::PseudoElement>) const;
 
 protected:
-    void visit_edges(JS::Cell::Visitor&);
+    ~Animatable();
+
+    void visit_edges(GC::Cell::Visitor&);
     // Lets go of the animations as the GC finalizes the element, so that an animation that only the lists held is no
     // longer alive to the host before anything else runs.
     void finalize_animations();

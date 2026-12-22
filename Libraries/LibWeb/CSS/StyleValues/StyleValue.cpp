@@ -9,52 +9,18 @@
 
 #include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibGfx/Font/Font.h>
-#include <LibGfx/Font/FontStyleMapping.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/BackgroundSizeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ColorFunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ColorSchemeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ContentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CounterDefinitionsStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CounterStyleStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FlexStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontSourceStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FrequencyStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageSetStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/OpacityValueStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PendingSubstitutionStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ResolutionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ShadowStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ShorthandStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
-#include <LibWeb/CSS/StyleValues/UnicodeRangeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/UnresolvedStyleValue.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -106,7 +72,7 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::AnchorSize:
         return adopt_ref(*new (nothrow) StyleValue(Type::AnchorSize, data));
     case StyleValueFFI::StyleValueData::Tag::BackgroundSize:
-        return adopt_ref(*new (nothrow) BackgroundSizeStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::BackgroundSize, data));
     case StyleValueFFI::StyleValueData::Tag::BasicShape:
         return adopt_ref(*new (nothrow) StyleValue(Type::BasicShape, data));
     case StyleValueFFI::StyleValueData::Tag::BorderRadius:
@@ -116,35 +82,35 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::BorderImageSlice:
         return adopt_ref(*new (nothrow) StyleValue(Type::BorderImageSlice, data));
     case StyleValueFFI::StyleValueData::Tag::Calculated:
-        return adopt_ref(*new (nothrow) CalculatedStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Calculated, data));
     case StyleValueFFI::StyleValueData::Tag::ColorFunction:
-        return adopt_ref(*new (nothrow) ColorFunctionStyleValue(data));
+        return adopt_ref(*new (nothrow) ColorStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::ColorInterpolationMethod:
         return adopt_ref(*new (nothrow) StyleValue(Type::ColorInterpolationMethod, data));
     case StyleValueFFI::StyleValueData::Tag::ColorMix:
         return adopt_ref(*new (nothrow) ColorStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::ColorScheme:
-        return adopt_ref(*new (nothrow) ColorSchemeStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::ColorScheme, data));
     case StyleValueFFI::StyleValueData::Tag::ConicGradient:
-        return adopt_ref(*new (nothrow) AbstractImageStyleValue(Type::ConicGradient, data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::ConicGradient, data));
     case StyleValueFFI::StyleValueData::Tag::CustomIdent:
-        return adopt_ref(*new (nothrow) CustomIdentStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::CustomIdent, data));
     case StyleValueFFI::StyleValueData::Tag::Display:
-        return adopt_ref(*new (nothrow) DisplayStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Display, data));
     case StyleValueFFI::StyleValueData::Tag::Cursor:
         return adopt_ref(*new (nothrow) CursorStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::CounterStyle:
-        return adopt_ref(*new (nothrow) CounterStyleStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::CounterStyle, data));
     case StyleValueFFI::StyleValueData::Tag::CounterStyleSystem:
         return adopt_ref(*new (nothrow) StyleValue(Type::CounterStyleSystem, data));
     case StyleValueFFI::StyleValueData::Tag::CounterDefinitions:
-        return adopt_ref(*new (nothrow) CounterDefinitionsStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::CounterDefinitions, data));
     case StyleValueFFI::StyleValueData::Tag::Counter:
         return adopt_ref(*new (nothrow) StyleValue(Type::Counter, data));
     case StyleValueFFI::StyleValueData::Tag::ContrastColor:
         return adopt_ref(*new (nothrow) ColorStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::Content:
-        return adopt_ref(*new (nothrow) ContentStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Content, data));
     case StyleValueFFI::StyleValueData::Tag::Edge:
         return adopt_ref(*new (nothrow) StyleValue(Type::Edge, data));
     case StyleValueFFI::StyleValueData::Tag::EmptyOptional:
@@ -159,39 +125,29 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::Number:
         return adopt_ref(*new (nothrow) NumberStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::Integer:
-        return adopt_ref(*new (nothrow) IntegerStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Integer, data));
     case StyleValueFFI::StyleValueData::Tag::Image:
-        return ImageStyleValue::adopt_rust_style_value_data(data);
+        return adopt_ref(*new (nothrow) StyleValue(Type::Image, data));
     case StyleValueFFI::StyleValueData::Tag::ImageSet:
-        return adopt_ref(*new (nothrow) ImageSetStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::ImageSet, data));
     case StyleValueFFI::StyleValueData::Tag::LightDark:
         return adopt_ref(*new (nothrow) ColorStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::LinearGradient:
-        return adopt_ref(*new (nothrow) AbstractImageStyleValue(Type::LinearGradient, data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::LinearGradient, data));
     case StyleValueFFI::StyleValueData::Tag::Angle:
-        return adopt_ref(*new (nothrow) AngleStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Angle, data));
     case StyleValueFFI::StyleValueData::Tag::Flex:
-        return adopt_ref(*new (nothrow) FlexStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Flex, data));
     case StyleValueFFI::StyleValueData::Tag::Filter:
-        switch (static_cast<FilterStyleValue::Kind>(data->filter.kind)) {
-        case FilterStyleValue::Kind::Blur:
-            return adopt_ref(*new (nothrow) BlurFilterStyleValue(data));
-        case FilterStyleValue::Kind::DropShadow:
-            return adopt_ref(*new (nothrow) DropShadowFilterStyleValue(data));
-        case FilterStyleValue::Kind::HueRotate:
-            return adopt_ref(*new (nothrow) HueRotateFilterStyleValue(data));
-        case FilterStyleValue::Kind::Color:
-            return adopt_ref(*new (nothrow) ColorFilterStyleValue(data));
-        }
-        VERIFY_NOT_REACHED();
+        return adopt_ref(*new (nothrow) StyleValue(Type::Filter, data));
     case StyleValueFFI::StyleValueData::Tag::FontSource:
-        return adopt_ref(*new (nothrow) FontSourceStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::FontSource, data));
     case StyleValueFFI::StyleValueData::Tag::FontStyle:
-        return adopt_ref(*new (nothrow) FontStyleStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::FontStyle, data));
     case StyleValueFFI::StyleValueData::Tag::Frequency:
-        return adopt_ref(*new (nothrow) FrequencyStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Frequency, data));
     case StyleValueFFI::StyleValueData::Tag::Function:
-        return adopt_ref(*new (nothrow) FunctionStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Function, data));
     case StyleValueFFI::StyleValueData::Tag::GridAutoFlow:
         return adopt_ref(*new (nothrow) StyleValue(Type::GridAutoFlow, data));
     case StyleValueFFI::StyleValueData::Tag::GridTemplateArea:
@@ -207,13 +163,13 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::Percentage:
         return adopt_ref(*new (nothrow) PercentageStyleValue(data));
     case StyleValueFFI::StyleValueData::Tag::Resolution:
-        return adopt_ref(*new (nothrow) ResolutionStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Resolution, data));
     case StyleValueFFI::StyleValueData::Tag::Time:
-        return adopt_ref(*new (nothrow) TimeStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Time, data));
     case StyleValueFFI::StyleValueData::Tag::OpacityValue:
-        return adopt_ref(*new (nothrow) OpacityValueStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::OpacityValue, data));
     case StyleValueFFI::StyleValueData::Tag::PendingSubstitution:
-        return adopt_ref(*new (nothrow) PendingSubstitutionStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::PendingSubstitution, data));
     case StyleValueFFI::StyleValueData::Tag::OpenTypeTagged:
         return adopt_ref(*new (nothrow) StyleValue(Type::OpenTypeTagged, data));
     case StyleValueFFI::StyleValueData::Tag::OverflowClipMargin:
@@ -221,7 +177,7 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::Position:
         return adopt_ref(*new (nothrow) StyleValue(Type::Position, data));
     case StyleValueFFI::StyleValueData::Tag::Ratio:
-        return adopt_ref(*new (nothrow) RatioStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Ratio, data));
     case StyleValueFFI::StyleValueData::Tag::Ray:
         return adopt_ref(*new (nothrow) StyleValue(Type::Ray, data));
     case StyleValueFFI::StyleValueData::Tag::Rect:
@@ -233,17 +189,17 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::RadialSize:
         return adopt_ref(*new (nothrow) StyleValue(Type::RadialSize, data));
     case StyleValueFFI::StyleValueData::Tag::RadialGradient:
-        return adopt_ref(*new (nothrow) AbstractImageStyleValue(Type::RadialGradient, data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::RadialGradient, data));
     case StyleValueFFI::StyleValueData::Tag::ScrollbarColor:
         return adopt_ref(*new (nothrow) StyleValue(Type::ScrollbarColor, data));
     case StyleValueFFI::StyleValueData::Tag::ScrollbarGutter:
         return adopt_ref(*new (nothrow) StyleValue(Type::ScrollbarGutter, data));
     case StyleValueFFI::StyleValueData::Tag::Shadow:
-        return adopt_ref(*new (nothrow) ShadowStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Shadow, data));
     case StyleValueFFI::StyleValueData::Tag::Shorthand:
-        return adopt_ref(*new (nothrow) ShorthandStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Shorthand, data));
     case StyleValueFFI::StyleValueData::Tag::String:
-        return adopt_ref(*new (nothrow) StringStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::String, data));
     case StyleValueFFI::StyleValueData::Tag::Superellipse:
         return adopt_ref(*new (nothrow) StyleValue(Type::Superellipse, data));
     case StyleValueFFI::StyleValueData::Tag::TextIndent:
@@ -253,17 +209,17 @@ ValueComparingNonnullRefPtr<StyleValue const> StyleValue::adopt_rust_style_value
     case StyleValueFFI::StyleValueData::Tag::TreeCountingFunction:
         return adopt_ref(*new (nothrow) StyleValue(Type::TreeCountingFunction, data));
     case StyleValueFFI::StyleValueData::Tag::Transformation:
-        return adopt_ref(*new (nothrow) TransformationStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Transformation, data));
     case StyleValueFFI::StyleValueData::Tag::ValueList:
         return adopt_ref(*new (nothrow) StyleValueList(data));
     case StyleValueFFI::StyleValueData::Tag::Tuple:
         return adopt_ref(*new (nothrow) StyleValue(Type::Tuple, data));
     case StyleValueFFI::StyleValueData::Tag::UnicodeRange:
-        return adopt_ref(*new (nothrow) UnicodeRangeStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::UnicodeRange, data));
     case StyleValueFFI::StyleValueData::Tag::Unresolved:
-        return adopt_ref(*new (nothrow) UnresolvedStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::Unresolved, data));
     case StyleValueFFI::StyleValueData::Tag::Url:
-        return adopt_ref(*new (nothrow) URLStyleValue(data));
+        return adopt_ref(*new (nothrow) StyleValue(Type::URL, data));
     default:
         VERIFY_NOT_REACHED();
     }
@@ -285,28 +241,9 @@ NonnullRefPtr<StyleValue const> StyleValue::intern(Atomic<StyleValue const*>& sl
     return *winner;
 }
 
-void StyleValue::set_style_sheet(StyleSheetState* style_sheet)
+bool StyleValue::color_depends_on_context() const
 {
-    // Only the types holding nested values with document-associated state care.
-    switch (type()) {
-    case Type::Content:
-        return as_content().set_style_sheet(style_sheet);
-    case Type::Image:
-        return as_image().set_style_sheet(style_sheet);
-    case Type::ImageSet:
-        return as_image_set().set_style_sheet(style_sheet);
-    case Type::Shorthand:
-        return as_shorthand().set_style_sheet(style_sheet);
-    case Type::ValueList:
-        return as_value_list().set_style_sheet(style_sheet);
-    default:
-        return;
-    }
-}
-
-bool StyleValue::is_computationally_independent() const
-{
-    return ComputedValuesFFI::rust_style_value_is_computationally_independent(m_value.operator->());
+    return ComputedValuesFFI::rust_style_value_color_depends_on_context(m_value.operator->());
 }
 
 bool StyleValue::contains_anchor_function() const
@@ -335,19 +272,10 @@ bool StyleValue::equals(StyleValue const& other) const
     case Type::Calculated:
         // Calculations compare by tree structure alone; the data also carries parse-context
         // fields (resolved type, accepted ranges) that must not affect equality.
-        return as_calculated().equals(other);
+        return other.type() == Type::Calculated && StyleValueFFI::rust_calc_equals(m_value.operator->(), other.m_value.operator->());
     default:
         return StyleValueFFI::rust_style_value_equals(m_value.data(), other.m_value.data());
     }
-}
-
-bool StyleValue::has_color() const
-{
-    if (type() == Type::Color)
-        return true;
-    if (type() == Type::Keyword)
-        return as_keyword().has_color();
-    return false;
 }
 
 Optional<Color> StyleValue::to_color(ColorResolutionStyle color_resolution_style) const
@@ -380,12 +308,6 @@ void StyleValue::serialize(Utf16StringBuilder& builder, SerializationMode mode) 
     builder.append(to_utf16_string(mode));
 }
 
-AbstractImageStyleValue const& StyleValue::as_abstract_image() const
-{
-    VERIFY(is_abstract_image());
-    return static_cast<AbstractImageStyleValue const&>(*this);
-}
-
 #define __ENUMERATE_CSS_STYLE_VALUE_TYPE(title_case, snake_case, style_value_class_name) \
     style_value_class_name const& StyleValue::as_##snake_case() const                    \
     {                                                                                    \
@@ -394,57 +316,6 @@ AbstractImageStyleValue const& StyleValue::as_abstract_image() const
     }
 ENUMERATE_CSS_STYLE_VALUE_TYPES
 #undef __ENUMERATE_CSS_STYLE_VALUE_TYPE
-
-StyleValueFFI::FfiElementFacts ElementFactsForRust::to_ffi() const
-{
-    Layout::RustFFI::DocumentHost const* document_host = nullptr;
-    Layout::BegunRead const* read = nullptr;
-    StyleNodeID style_node;
-    if (abstract_element.has_value()) {
-        auto const& element = abstract_element->element();
-        auto const& render_document = element.document().style_computer().style_engine().render_document();
-        document_host = render_document.host();
-        read = Layout::ForcedReadScope { render_document };
-        style_node = element.style_node_id();
-    }
-    return {
-        .has_element = abstract_element.has_value(),
-        .callback_context = this,
-        .fill_container_bases = [](void const* opaque_facts, u8 unit_mask, void* length) {
-            auto const& facts = *static_cast<ElementFactsForRust const*>(opaque_facts);
-            *static_cast<ComputedValuesFFI::FfiLengthResolutionContext*>(length) = to_ffi_length_resolution_context_with_container_bases(*facts.length_resolution_context, unit_mask); },
-        .tree_counting = [](void const* opaque_facts, u64* sibling_count, u64* sibling_index) {
-            auto const& facts = *static_cast<ElementFactsForRust const*>(opaque_facts);
-            if (!facts.abstract_element.has_value())
-                return false;
-            const_cast<DOM::Element&>(facts.abstract_element->element()).set_style_uses_tree_counting_function();
-            auto tree_counting = facts.abstract_element->tree_counting_function_resolution_context();
-            *sibling_count = tree_counting.sibling_count;
-            *sibling_index = tree_counting.sibling_index;
-            return true; },
-        .document_host = document_host,
-        .read = read,
-        .style_node = style_node.value(),
-    };
-}
-
-ValueComparingNonnullRefPtr<StyleValue const> StyleValue::absolutized(ComputationContext const& context) const
-{
-    auto length_context = to_ffi_length_resolution_context(context.length_resolution_context);
-    auto document_base_url = context.abstract_element.has_value() ? context.abstract_element->document().serialized_base_url() : String {};
-    ElementFactsForRust element_facts { &context.length_resolution_context, context.abstract_element };
-    StyleValueFFI::FfiAbsolutizationContext ffi_context {
-        .length = &length_context,
-        .has_scheme = context.color_scheme.has_value(),
-        .scheme = static_cast<u8>(context.color_scheme.has_value() ? to_underlying(*context.color_scheme) : 0),
-        .document_base_url = document_base_url.bytes().data(),
-        .document_base_url_length = document_base_url.bytes().size(),
-        .element_facts = element_facts.to_ffi(),
-    };
-    if (auto const* absolutized = StyleValueFFI::rust_style_value_absolutize(m_value.operator->(), &ffi_context))
-        return adopt_rust_style_value_data(absolutized);
-    return *this;
-}
 
 // https://drafts.css-houdini.org/css-typed-om-1/#subdivide-into-iterations
 StyleValueVector StyleValue::subdivide_into_iterations(PropertyNameAndID const& property) const
@@ -459,42 +330,13 @@ StyleValueVector StyleValue::subdivide_into_iterations(PropertyNameAndID const& 
     return StyleValueVector { *this };
 }
 
-double number_from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<double> percentage_basis)
-{
-    if (style_value->is_number())
-        return style_value->as_number().number();
-
-    if (style_value->is_calculated()) {
-        auto const& calculated_style_value = style_value->as_calculated();
-
-        if (calculated_style_value.resolves_to_number())
-            return calculated_style_value.resolve_number({}).value();
-
-        if (calculated_style_value.resolves_to_percentage()) {
-            VERIFY(percentage_basis.has_value());
-
-            return calculated_style_value.resolve_percentage({}).value().as_fraction() * percentage_basis.value();
-        }
-
-        VERIFY_NOT_REACHED();
-    }
-
-    if (style_value->is_percentage()) {
-        VERIFY(percentage_basis.has_value());
-
-        return percentage_basis.value() * style_value->as_percentage().percentage().as_fraction();
-    }
-
-    VERIFY_NOT_REACHED();
-}
-
 Utf16FlyString string_from_style_value(NonnullRefPtr<StyleValue const> const& style_value)
 {
     if (style_value->is_string())
-        return style_value->as_string().string_value();
+        return css_string_from_rust(&style_value->rust_style_value_data()->string.string);
 
     if (style_value->is_custom_ident())
-        return style_value->as_custom_ident().custom_ident();
+        return css_string_from_rust(&style_value->rust_style_value_data()->custom_ident.custom_ident);
 
     VERIFY_NOT_REACHED();
 }

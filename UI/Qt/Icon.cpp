@@ -9,12 +9,13 @@
 #include <AK/QuickSort.h>
 #include <AK/Vector.h>
 #include <LibCore/Resource.h>
+#include <LibGfx/Bitmap.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Motion.h>
-#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
 
+#include <QFile>
 #include <QIconEngine>
 #include <QPainter>
 #include <QPainterPath>
@@ -32,9 +33,41 @@ namespace Ladybird {
 QIcon load_icon_from_uri(StringView uri)
 {
     auto resource = MUST(Core::Resource::load_from_uri(uri));
-    auto path = qstring_from_ak_string(resource->filesystem_path());
+    auto path = resource->filesystem_path();
+    auto name = QFile::decodeName(path.characters());
+    if (QFile::encodeName(name) == path.characters())
+        return QIcon { name };
 
-    return QIcon { path };
+    auto data = resource->data();
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(data.data(), static_cast<uint>(data.size())))
+        return {};
+    return QIcon { pixmap };
+}
+
+QImage image_borrowing_bitmap(Gfx::Bitmap const& bitmap)
+{
+    auto is_premultiplied = bitmap.alpha_type() == Gfx::AlphaType::Premultiplied;
+    // NB: The bytes of BGRA8888 pixels are those of ARGB32 on a little-endian machine, while the decoders of some
+    //     formats give RGBA8888 pixels.
+    QImage::Format format;
+    switch (bitmap.format()) {
+    case Gfx::BitmapFormat::BGRx8888:
+        format = QImage::Format_RGB32;
+        break;
+    case Gfx::BitmapFormat::BGRA8888:
+        format = is_premultiplied ? QImage::Format_ARGB32_Premultiplied : QImage::Format_ARGB32;
+        break;
+    case Gfx::BitmapFormat::RGBx8888:
+        format = QImage::Format_RGBX8888;
+        break;
+    case Gfx::BitmapFormat::RGBA8888:
+        format = is_premultiplied ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGBA8888;
+        break;
+    default:
+        return {};
+    }
+    return QImage(bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), static_cast<qsizetype>(bitmap.pitch()), format);
 }
 
 // Favicons get slightly rounded corners, so that square ones sit well in the round shapes of the chrome around them.
@@ -73,6 +106,72 @@ QIcon favicon_from_png(ReadonlyBytes favicon_png, int logical_size)
         icon.addPixmap(favicon_with_rounded_corners(scaled_pixmap));
     }
     return icon;
+}
+
+// Draws an icon in a single color, as it draws for each size and device pixel ratio.
+class RecoloredIconEngine : public QIconEngine {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    RecoloredIconEngine(QIcon icon, QColor color)
+        : m_icon(AK::move(icon))
+        , m_color(color)
+    {
+    }
+
+    virtual QIconEngine* clone() const override { return new RecoloredIconEngine(m_icon, m_color); }
+    virtual QSize actualSize(QSize const& size, QIcon::Mode mode, QIcon::State state) override { return m_icon.actualSize(size, mode, state); }
+    virtual QList<QSize> availableSizes(QIcon::Mode mode, QIcon::State state) override { return m_icon.availableSizes(mode, state); }
+    virtual QPixmap pixmap(QSize const& size, QIcon::Mode mode, QIcon::State state) override { return scaledPixmap(size, mode, state, 1); }
+
+    virtual QPixmap scaledPixmap(QSize const& size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        auto pixmap = m_icon.pixmap(size, scale, mode, state);
+        QPainter painter(&pixmap);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(pixmap.rect(), m_color);
+        return pixmap;
+    }
+
+    virtual void paint(QPainter* painter, QRect const& rect, QIcon::Mode mode, QIcon::State state) override
+    {
+        auto device_pixel_ratio = painter->device() ? painter->device()->devicePixelRatio() : 1;
+        painter->drawPixmap(rect, scaledPixmap(rect.size(), mode, state, device_pixel_ratio));
+    }
+
+private:
+    QIcon m_icon;
+    QColor m_color;
+};
+
+QIcon favicon_in_color(QIcon const& favicon, QColor const& color)
+{
+    auto is_close = [](QRgb first, QRgb second) {
+        return abs(qRed(first) - qRed(second)) <= 8 && abs(qGreen(first) - qGreen(second)) <= 8 && abs(qBlue(first) - qBlue(second)) <= 8;
+    };
+
+    auto sizes = favicon.availableSizes();
+    if (sizes.isEmpty())
+        return favicon;
+    for (auto size : sizes) {
+        auto image = favicon.pixmap(size, 1).toImage().convertToFormat(QImage::Format_ARGB32);
+        Optional<QRgb> ink;
+        for (int y = 0; y < image.height(); ++y) {
+            auto const* line = reinterpret_cast<QRgb const*>(image.constScanLine(y));
+            for (int x = 0; x < image.width(); ++x) {
+                // The faint edges of the drawing are left out, as their colors are the least exact.
+                if (qAlpha(line[x]) < 192)
+                    continue;
+                if (!ink.has_value())
+                    ink = line[x];
+                else if (!is_close(*ink, line[x]))
+                    return favicon;
+            }
+        }
+        if (!ink.has_value())
+            return favicon;
+    }
+    return QIcon(new RecoloredIconEngine(favicon, color));
 }
 
 // Parses the path data of an SVG <path> element. Only the commands used by the icons below are understood: moveto,
@@ -266,11 +365,15 @@ static QPainterPath parse_svg_path(StringView data)
 // shape with a line through its middle is centered on 7.5 for the same reason. Lines keep a pixel between them.
 static constexpr auto BACK_ICON_PATH = "M10.5 2.5l-5 5 5 5"sv;
 static constexpr auto FORWARD_ICON_PATH = "M5.5 2.5l5 5-5 5"sv;
+// A house: its roof, and the door in the middle of its front.
+static constexpr auto HOME_ICON_PATH = "M2.75 7.25 8 2.75l5.25 4.5v5.25a1 1 0 0 1-1 1h-2.5v-3.5h-3.5v3.5h-2.5a1 1 0 0 1-1-1z"sv;
 static constexpr auto RELOAD_ICON_PATH = "M13.41 9a5.5 5.5 0 0 1-5.41 4.5a5.5 5.5 0 1 1 3.89-9.39L13.5 5.5M13.5 2v3.5H10"sv;
 static constexpr auto SITE_SETTINGS_ICON_PATH = "M1.5 4.5h7M12.5 4.5h1M1.5 11.5h1M6.5 11.5h7M12.5 4.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0M6.5 11.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0"sv;
 static constexpr auto MICROPHONE_ICON_PATH = "M7.5 1.5a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0v-4a2 2 0 0 1 2-2zM2.5 7.5a5 5 0 0 0 10 0M7.5 12.5v2M5.5 14.5h4"sv;
 // A video camera: its body, and the hood of its lens to the right.
 static constexpr auto CAMERA_ICON_PATH = "M2.5 4.5h7a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM10.5 7l4-2.5v7l-4-2.5"sv;
+// A monitor on its stand.
+static constexpr auto DISPLAY_ICON_PATH = "M2.5 2.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM7.5 10.5v3M4.5 13.5h6"sv;
 static constexpr auto LOCATION_ICON_PATH = "M7.5 14.5C4.5 11.3 2.5 8.8 2.5 6.5a5 5 0 0 1 10 0c0 2.3-2 4.8-5 8zM9.5 6.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0"sv;
 static constexpr auto NOTIFICATIONS_ICON_PATH = "M7.5 1.5a4 4 0 0 1 4 4v3l2 3h-12l2-3v-3a4 4 0 0 1 4-4zM5.5 14.5h4"sv;
 // A head over shoulders.
@@ -305,6 +408,8 @@ static constexpr auto HUB_ICON_PATH = "M7.5 5.5a2 2 0 1 1 0 4a2 2 0 1 1 0-4zM7.5
 static constexpr auto IMAGE_ICON_PATH = "M2.5 2.5h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM1.5 11.5l3.5-3.5 5.5 5.5M9.5 9.5l2-2 3 3M10.5 5.5v.01"sv;
 static constexpr auto FOLDER_ICON_PATH = "M2.5 2.5h3l2 2h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"sv;
 static constexpr auto FEEDBACK_ICON_PATH = "M4 1.5h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5H7l-2.5 2.5v-2.5H4a2.5 2.5 0 0 1-2.5-2.5V4a2.5 2.5 0 0 1 2.5-2.5zM7.5 4.25v1.6M7.5 8.75v.01"sv;
+// A puzzle piece, with a knob on its top and its right.
+static constexpr auto EXTENSIONS_ICON_PATH = "M2.5 4.5h3a1.5 1.5 0 1 1 3 0h3v3a1.5 1.5 0 1 1 0 3v3h-9z"sv;
 static constexpr auto EXTERNAL_LINK_ICON_PATH = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3M9.5 1.5h4v4M13.5 1.5l-6 6"sv;
 
 // The window controls of Windows and Linux are drawn on a 10 px box in the middle of the icon.
@@ -332,6 +437,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return FORWARD_ICON_PATH;
     case ChromeIcon::Reload:
         return RELOAD_ICON_PATH;
+    case ChromeIcon::Home:
+        return HOME_ICON_PATH;
     case ChromeIcon::NewTab:
         return NEW_TAB_ICON_PATH;
     case ChromeIcon::AllTabs:
@@ -382,6 +489,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return MICROPHONE_ICON_PATH;
     case ChromeIcon::Camera:
         return CAMERA_ICON_PATH;
+    case ChromeIcon::Display:
+        return DISPLAY_ICON_PATH;
     case ChromeIcon::Location:
         return LOCATION_ICON_PATH;
     case ChromeIcon::Notifications:
@@ -400,6 +509,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return PAUSE_ICON_PATH;
     case ChromeIcon::Feedback:
         return FEEDBACK_ICON_PATH;
+    case ChromeIcon::Extensions:
+        return EXTENSIONS_ICON_PATH;
     case ChromeIcon::ExternalLink:
         return EXTERNAL_LINK_ICON_PATH;
     case ChromeIcon::ZoomOut:
@@ -1151,25 +1262,32 @@ QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio)
     };
 }
 
-// The logomark traces x = sin 2t, y = sin 3t, scaled 179 : 145, on a box of 22 by 18.4 around its middle.
-static constexpr auto LOGOMARK_PATH = "M0 0 L1.39 1.68 L2.76 3.29 L4.07 4.76 L5.30 6.02 L6.43 7.02 L7.43 7.70 L8.29 8.06 L8.99 8.06 L9.51 7.70 L9.85 7.02 L9.99 6.02 L9.95 4.76 L9.70 3.29 L9.27 1.68 L8.66 0 L7.88 -1.68 L6.95 -3.29 L5.88 -4.76 L4.69 -6.02 L3.42 -7.02 L2.08 -7.70 L0.70 -8.06 L-0.70 -8.06 L-2.08 -7.70 L-3.42 -7.02 L-4.69 -6.02 L-5.88 -4.76 L-6.95 -3.29 L-7.88 -1.68 L-8.66 0 L-9.27 1.68 L-9.70 3.29 L-9.95 4.76 L-9.99 6.02 L-9.85 7.02 L-9.51 7.70 L-8.99 8.06 L-8.29 8.06 L-7.43 7.70 L-6.43 7.02 L-5.30 6.02 L-4.07 4.76 L-2.76 3.29 L-1.39 1.68 L0 0 L1.39 -1.68 L2.76 -3.29 L4.07 -4.76 L5.30 -6.02 L6.43 -7.02 L7.43 -7.70 L8.29 -8.06 L8.99 -8.06 L9.51 -7.70 L9.85 -7.02 L9.99 -6.02 L9.95 -4.76 L9.70 -3.29 L9.27 -1.68 L8.66 0 L7.88 1.68 L6.95 3.29 L5.88 4.76 L4.69 6.02 L3.42 7.02 L2.08 7.70 L0.70 8.06 L-0.70 8.06 L-2.08 7.70 L-3.42 7.02 L-4.69 6.02 L-5.88 4.76 L-6.95 3.29 L-7.88 1.68 L-8.66 0 L-9.27 -1.68 L-9.70 -3.29 L-9.95 -4.76 L-9.99 -6.02 L-9.85 -7.02 L-9.51 -7.70 L-8.99 -8.06 L-8.29 -8.06 L-7.43 -7.70 L-6.43 -7.02 L-5.30 -6.02 L-4.07 -4.76 L-2.76 -3.29 L-1.39 -1.68 Z"sv;
-static constexpr QRectF LOGOMARK_BOUNDS { -11, -9.2, 22, 18.4 };
+// The strand of the logomark's artwork, which the artwork strokes 109 units wide in a box of 2179 by 1774 units.
+static constexpr auto LOGOMARK_STRAND = "M-4-9c190 274 656 863 919 836s16-774-74-951S503-828-2-829-798-266-898 7s-245 814-5 823S-281 361-29 10s720-886 957-837S948-57 787 232 360 876-86 825-819 247-930-100s-184-752 57-728S-194-283-4-9z"sv;
+static constexpr QSizeF LOGOMARK_BOX { 2179, 1774 };
 
-void paint_logomark(QPainter& painter, QRectF const& rect, QColor const& color, qreal stroke_width)
+// The artwork has a heavier strand at small sizes: 128 units up to a width of 30 px, and 109 units from 50 px.
+static qreal logomark_strand_width(qreal logomark_width)
 {
-    static auto const path = parse_svg_path(LOGOMARK_PATH);
+    return clamp(156.5 - 0.95 * logomark_width, 109.0, 128.0);
+}
 
-    // NB: The stroke width is given on the logomark's own box, as the design gives it, so it scales along with the path.
-    auto scale = min(rect.width() / LOGOMARK_BOUNDS.width(), rect.height() / LOGOMARK_BOUNDS.height());
+void paint_logomark(QPainter& painter, QRectF const& rect, QBrush const& brush)
+{
+    static auto const strand = parse_svg_path(LOGOMARK_STRAND);
+    static auto const strand_bounds = strand.boundingRect();
+
+    auto strand_width = logomark_strand_width(min(rect.width(), rect.height() * LOGOMARK_BOX.width() / LOGOMARK_BOX.height()));
+    auto scale = min(rect.width() / (strand_bounds.width() + strand_width), rect.height() / (strand_bounds.height() + strand_width));
+    QPainterPathStroker stroker;
+    stroker.setWidth(strand_width);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.translate(rect.center());
     painter.scale(scale, scale);
-    painter.translate(-LOGOMARK_BOUNDS.center());
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(color, stroke_width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter.drawPath(path);
+    painter.translate(-strand_bounds.center());
+    painter.fillPath(stroker.createStroke(strand), brush);
     painter.restore();
 }
 

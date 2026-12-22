@@ -8,6 +8,9 @@
 
 #include <AK/HashMap.h>
 #include <AK/Utf16String.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
+#include <LibGC/Ptr.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/Worker.h>
 #include <LibWeb/Forward.h>
@@ -25,8 +28,8 @@ struct WorkerOptions {
 };
 
 // FIXME: Figure out a better naming convention for this type of parent/child process pattern.
-class WorkerAgentParent : public JS::Cell {
-    GC_CELL(WorkerAgentParent, JS::Cell);
+class WorkerAgentParent : public GC::Cell {
+    GC_CELL(WorkerAgentParent, GC::Cell);
     GC_DECLARE_ALLOCATOR(WorkerAgentParent);
 
 public:
@@ -42,6 +45,8 @@ public:
     static WEB_API void did_write_rtc_transform_encoded_frame(WorkerAgentOwnerToken, u64 transform_id, WebRTC::EncodedFrame);
 
     void terminate();
+
+    RefPtr<DedicatedWorkerThreadLink> dedicated_worker_thread_link() const { return m_dedicated_worker_thread_link; }
 
 protected:
     virtual void visit_edges(Cell::Visitor&) override;

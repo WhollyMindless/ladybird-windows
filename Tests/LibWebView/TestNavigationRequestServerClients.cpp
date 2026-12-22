@@ -10,7 +10,7 @@
 #include <LibTest/TestCase.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/NavigationRequestServerClient.h>
+#include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/RequestServerManager.h>
 
 namespace {
@@ -39,12 +39,12 @@ WebView::NavigationRequestSites sites_of(StringView site)
     return { .top_level_site = Utf16String::from_utf8(site), .frame_site = Utf16String::from_utf8(site) };
 }
 
-NonnullRefPtr<WebView::NavigationRequestServerClient> connect(WebView::BrowsingSession& session, Optional<WebView::NavigationRequestSites> sites, Optional<u64> performance_owner = {})
+NonnullRefPtr<WebView::PartitionedRequestServerClient> connect(WebView::BrowsingSession& session, Optional<WebView::NavigationRequestSites> sites, Optional<u64> performance_owner = {})
 {
-    return MUST(WebView::NavigationRequestServerClient::connect(session, move(sites), performance_owner));
+    return MUST(WebView::PartitionedRequestServerClient::connect(session, move(sites), performance_owner));
 }
 
-NonnullRefPtr<WebView::RequestServerInstance> instance_of(WebView::NavigationRequestServerClient const& client)
+NonnullRefPtr<WebView::RequestServerInstance> instance_of(WebView::PartitionedRequestServerClient const& client)
 {
     auto instance = WebView::RequestServerManager::the().instance_for_client(client.client_id());
     VERIFY(instance);
@@ -137,4 +137,28 @@ TEST_CASE(a_site_request_server_lives_while_its_navigation_client_does)
 
     client = nullptr;
     Core::EventLoop::current().spin_until([&] { return instance->is_retired(); });
+}
+
+TEST_CASE(a_site_stays_on_the_fallback_request_server_until_its_last_client_disconnects)
+{
+    Test::HeadlessTestEnvironment environment { "TestRequestServerFallbackLifetime"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto& session = WebView::Application::default_session();
+
+    RefPtr first = connect(session, sites_of("https://a.example"sv));
+    auto dedicated = instance_of(*first);
+    auto site = sites_of("https://b.example"sv);
+    RefPtr second = connect(session, site);
+    auto shared = instance_of(*second);
+    EXPECT(!shared->site().has_value());
+
+    first = nullptr;
+    Core::EventLoop::current().spin_until([&] { return dedicated->is_retired(); });
+    RefPtr third = connect(session, site);
+    EXPECT_EQ(instance_of(*third).ptr(), shared.ptr());
+
+    second = nullptr;
+    third = nullptr;
+    Core::EventLoop::current().spin_until([&] { return shared->client_ids().is_empty(); });
+    EXPECT_EQ(instance_of(*connect(session, site))->site(), site.top_level_site);
 }

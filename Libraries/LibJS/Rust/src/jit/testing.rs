@@ -25,6 +25,9 @@
 //! - `jit.discardCount(f)`: how often the code of `f` was discarded.
 //! - `jit.inCompiledCode()`: whether the function calling it runs in compiled code as the compiled function itself
 //!   (calls from callees inlined into compiled code answer false).
+//! - `jit.helperDeclineCount()`: how often a runtime helper that takes the steps of a builtin where they run no code
+//!   declined, so that JIT code called the builtin, in this VM so far. Only the helpers that decline through
+//!   `declined()` in helper_calls.rs count; other helpers decline without counting.
 
 use super::code::CompileState;
 use super::feedback_dump::describe_feedback;
@@ -32,6 +35,7 @@ use super::tier_up;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::jit::InterpreterTier;
+use crate::jit_hints::RefusalReason;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::EcmascriptFunctionObject;
 use crate::layout::object::Object;
@@ -59,6 +63,7 @@ const FUNCTIONS: &[(&str, RawNativeFunctionPointer, i32)] = &[
     ("exitSites", raw_native!(exit_sites), 1),
     ("discardCount", raw_native!(discard_count), 1),
     ("inCompiledCode", raw_native!(in_compiled_code), 0),
+    ("helperDeclineCount", raw_native!(helper_decline_count), 0),
 ];
 
 fn key(name: &str) -> PropertyKey {
@@ -108,7 +113,7 @@ fn prepare(vm: &Vm) -> ThrowCompletionOr<Value> {
         return Ok(Value::UNDEFINED);
     }
     executable.set_interpreter_tier(InterpreterTier::Profiling);
-    executable.head.tier_up_budget.set(i32::MAX);
+    super::hints::replace_profiling_budget(&executable, i32::MAX);
     Ok(Value::UNDEFINED)
 }
 
@@ -162,7 +167,7 @@ fn never_compile(vm: &Vm) -> ThrowCompletionOr<Value> {
         executable.refuse_jit_compile_once_detached();
         return Ok(Value::UNDEFINED);
     }
-    tier_up::refuse_jit_compile(vm, &executable);
+    tier_up::refuse_jit_compile(vm, &executable, RefusalReason::Requested);
     Ok(Value::UNDEFINED)
 }
 
@@ -212,4 +217,9 @@ fn in_compiled_code(vm: &Vm) -> ThrowCompletionOr<Value> {
         core::ops::ControlFlow::Break(())
     });
     Ok(Value::from_bool(in_compiled_code))
+}
+
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn helper_decline_count(vm: &Vm) -> ThrowCompletionOr<Value> {
+    Ok(Value::from_f64(vm.jit.helper_decline_count() as f64))
 }

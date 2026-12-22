@@ -25,6 +25,7 @@ public:
 
     ReplicatedNavigableState const& replicated_state() const { return m_replicated_state; }
     void set_replicated_state(ReplicatedNavigableState);
+    void give_natural_size_to_container();
 
     Vector<GC::Ref<Navigable>> const& children() const { return m_children; }
     void append_child(GC::Ref<Navigable>);
@@ -36,9 +37,6 @@ public:
     // the document activates and the local navigable takes the node's place in the graph.
     GC::Ptr<LocalNavigable> provisional_navigable() const { return m_provisional_navigable; }
     void set_provisional_navigable(GC::Ptr<LocalNavigable> navigable) { m_provisional_navigable = navigable; }
-
-    virtual bool has_been_destroyed() const override { return m_has_been_destroyed; }
-    virtual void set_has_been_destroyed() override;
 
     Optional<Web::CompositorContextId> compositor_context_id() const { return m_replicated_state.compositor_context_id; }
 
@@ -80,7 +78,6 @@ public:
     virtual GC::Ptr<Navigable> active_browsing_context_one_permitted_sandboxed_navigator() const override;
     virtual ReplicatedContainerState container_state() const override;
 
-    virtual bool has_session_history_entry_and_ready_for_navigation() const override;
     virtual bool delays_the_load_event_of_its_container() const override;
 
     virtual GC::Ptr<DOM::Node> currently_focused_area() override;
@@ -90,7 +87,7 @@ private:
 
     virtual void visit_edges(Cell::Visitor&) override;
 
-    virtual WebIDL::ExceptionOr<void> continue_navigation_in_active_document_agent(PreparedNavigation) override;
+    virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
 
     ReplicatedNavigableState m_replicated_state;
 
@@ -104,8 +101,6 @@ private:
 
     // Set by window.close() here, before the process hosting the navigable replicates its own.
     bool m_closing { false };
-
-    bool m_has_been_destroyed { false };
 };
 
 WEB_API GC::WeakHashSet<RemoteNavigable>& all_remote_navigables();

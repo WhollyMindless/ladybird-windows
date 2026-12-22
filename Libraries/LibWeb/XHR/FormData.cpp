@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/XHR/FormData.h>
 
@@ -14,9 +12,7 @@ namespace Web::XHR {
 extern "C" {
 
 // Defined in Bindings/Rust/src/xhr/exports.rs.
-void* web_form_data_create(JSVM*, ReadonlySpan<FormDataEntryABI> entries);
-size_t web_form_data_entry_count(void* form_data);
-FormDataEntryABI web_form_data_entry(void* form_data, size_t index);
+void* web_form_data_create(ReadonlySpan<FormDataEntryABI> entries);
 }
 
 void FormDataEntry::visit_edges(GC::Cell::Visitor& visitor) const
@@ -51,17 +47,7 @@ GC::Ref<FormData> FormData::create(GC::RootVector<FormDataEntry> const& entry_li
     entries.ensure_capacity(entry_list.size());
     for (auto const& entry : entry_list)
         entries.unchecked_append(form_data_entry_to_abi(entry));
-    return GC::Ref { *static_cast<FormData*>(web_form_data_create(JS::HostABI::vm_to_abi(JS::VM::the()), entries)) };
-}
-
-GC::RootVector<FormDataEntry> FormData::entry_list() const
-{
-    auto count = web_form_data_entry_count(const_cast<FormData*>(this));
-    GC::RootVector<FormDataEntry> entry_list;
-    entry_list.ensure_capacity(count);
-    for (size_t index = 0; index < count; ++index)
-        entry_list.unchecked_append(form_data_entry_from_abi(web_form_data_entry(const_cast<FormData*>(this), index)));
-    return entry_list;
+    return GC::Ref { *static_cast<FormData*>(web_form_data_create(entries)) };
 }
 
 }

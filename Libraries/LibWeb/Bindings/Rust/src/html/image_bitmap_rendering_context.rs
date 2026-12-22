@@ -13,11 +13,12 @@ use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, Realm, Trace};
 
-use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Ref, Wrappable};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::Canvas;
 use crate::html::image_bitmap::ImageBitmap;
+use crate::web_gl::web_gl_rendering_context_base::HTMLCanvasElementOrOffscreenCanvas;
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#concept-imagebitmaprenderingcontext-bitmap-mode
 enum BitmapMode {
@@ -31,7 +32,7 @@ enum BitmapMode {
 #[derive(Trace)]
 pub(crate) struct ImageBitmapRenderingContext {
     canvas_cell: ForeignCellSlot,
-    #[gc(untraced)]
+    #[gc(untraced = "canvas_cell keeps the canvas alive")]
     canvas: Canvas,
     #[gc(untraced)]
     bitmap_mode: RefCell<BitmapMode>,
@@ -41,6 +42,7 @@ pub(crate) struct ImageBitmapRenderingContext {
     origin_clean: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/canvas.html#concept-imagebitmaprenderingcontext-alpha
     #[gc(untraced)]
+    #[expect(dead_code, reason = "FIXME: Paint the output bitmap as opaque if this is false.")]
     alpha: bool,
 }
 
@@ -71,7 +73,7 @@ impl ImageBitmapRenderingContext {
         // 3. Initialize context's canvas attribute to point to target.
         let canvas_cell = ForeignCellSlot::empty();
         // SAFETY: The canvas is a live cell of the heap that the runtime allocates from.
-        unsafe { canvas_cell.set(Some(canvas.cell)) };
+        unsafe { canvas_cell.set(Some(canvas.cell())) };
 
         // 4. Set context's output bitmap to the same bitmap as target's bitmap (so that they are shared).
         // 5. Run the steps to set an ImageBitmapRenderingContext's output bitmap with context.
@@ -89,7 +91,7 @@ impl ImageBitmapRenderingContext {
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-imagebitmaprenderingcontext-canvas
-    pub(crate) fn canvas(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn canvas(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<HTMLCanvasElementOrOffscreenCanvas> {
         // The canvas attribute must return the value it was initialized to when the object was created.
         Ok(self.canvas.wrapper(cx.realm()))
     }
@@ -97,7 +99,7 @@ impl ImageBitmapRenderingContext {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-imagebitmaprenderingcontext-transferfromimagebitmap
     pub(crate) fn transfer_from_image_bitmap(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         bitmap: Option<Ref<ImageBitmap>>,
     ) -> WebIdlResult<()> {
         // 1. Let bitmapContext be the ImageBitmapRenderingContext object on which the transferFromImageBitmap() method
@@ -167,16 +169,16 @@ impl ImageBitmapRenderingContext {
         }
     }
 
-    /// Whether the bitmap mode is blank.
-    pub(crate) fn is_blank(&self) -> bool {
-        matches!(*self.bitmap_mode.borrow(), BitmapMode::Blank)
+    /// The frame of the output bitmap in valid mode, which is None for an output bitmap without bitmap data, or None in
+    /// blank mode.
+    pub(crate) fn valid_output_bitmap(&self) -> Option<Option<ImageFrameHandle>> {
+        match &*self.bitmap_mode.borrow() {
+            BitmapMode::Valid(frame) => Some(frame.clone()),
+            BitmapMode::Blank => None,
+        }
     }
 
     pub(crate) fn origin_clean(&self) -> bool {
         self.origin_clean.get()
-    }
-
-    pub(crate) fn alpha(&self) -> bool {
-        self.alpha
     }
 }

@@ -6,6 +6,7 @@
 
 #include <LibWeb/CSS/Fetch.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -158,7 +159,7 @@ GC::Ptr<Fetch::Infrastructure::FetchController> fetch_a_style_resource(StyleReso
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
     fetch_algorithms_input.process_response_consume_body = process_response;
 
-    return Fetch::Fetching::fetch(environment_settings.realm(), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    return Fetch::Fetching::fetch(environment_settings, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://drafts.csswg.org/css-images-4/#fetch-an-external-image-for-a-stylesheet
@@ -188,6 +189,50 @@ GC::Ptr<HTML::SharedResourceRequest> fetch_an_external_image_for_a_stylesheet(St
         shared_resource_request->fetch_resource(*request);
 
     return shared_resource_request;
+}
+
+// NB: The image's request keeps the modifiers and the referrer context of its style sheet, but takes the URL it resolved
+//     to, which the CSS image resources of the document key it by.
+extern "C" HTML::SharedResourceRequest* web_css_fetch_style_image(DOM::Document&, StyleValueFFI::StyleValueData const&, u8 const* url, size_t url_length);
+extern "C" HTML::SharedResourceRequest* web_css_fetch_style_image(DOM::Document& document, StyleValueFFI::StyleValueData const& image, u8 const* url, size_t url_length)
+{
+    auto const& data = *image.image._0;
+    auto original_url = url_from_rust_data(data.url, data.url_type, data.url_modifiers);
+    URL request_url { MUST(String::from_utf8({ url, url_length })), original_url.type(), original_url.request_url_modifiers() };
+    RuleOrDeclaration rule_or_declaration {
+        .environment_settings_object = document.relevant_settings_object(),
+        .value = RuleOrDeclaration::Rule {},
+        .style_resource_base_url = data.resource_context.has_base_url ? DOMURL::parse(url_text_from_rust_data(data.resource_context.base_url)) : OptionalNone {},
+        .parent_style_sheet_origin_clean = data.resource_context.has_parent_style_sheet_origin_clean ? Optional<bool> { data.resource_context.parent_style_sheet_origin_clean } : OptionalNone {},
+    };
+    // NB: This can only fail if the URL is invalid or ResourceLoader is not initialized, neither of which should be the
+    //     case here.
+    auto request = fetch_an_external_image_for_a_stylesheet(request_url, rule_or_declaration, document);
+    VERIFY(request);
+    return request.ptr();
+}
+
+// Declared in Bindings/Rust/src/css/font_loader.rs and font_computer.rs.
+extern "C" {
+Fetch::Infrastructure::FetchController* web_css_fetch_font(HTML::EnvironmentSettingsObject&, StyleSheetState const*, StyleValueFFI::StyleValueData const& source, GC::Cell& steps);
+u8 web_css_sheet_fetched_referrer_policy(StyleSheetState const&);
+}
+
+Fetch::Infrastructure::FetchController* web_css_fetch_font(HTML::EnvironmentSettingsObject& environment, StyleSheetState const* sheet, StyleValueFFI::StyleValueData const& source, GC::Cell& steps)
+{
+    auto const& font_source = *source.font_source._0;
+    RuleOrDeclaration rule_or_declaration {
+        .environment_settings_object = environment,
+        .value = RuleOrDeclaration::Rule { const_cast<StyleSheetState*>(sheet) },
+        .style_resource_base_url = {},
+        .parent_style_sheet_origin_clean = {},
+    };
+    return fetch_a_style_resource(url_from_rust_data(font_source.url, font_source.url_type, font_source.url_modifiers), rule_or_declaration, Fetch::Infrastructure::Request::Destination::Font, CorsMode::Cors, Fetch::Fetching::create_process_response_consume_body(steps)).ptr();
+}
+
+u8 web_css_sheet_fetched_referrer_policy(StyleSheetState const& sheet)
+{
+    return to_underlying(sheet.fetched_referrer_policy().value_or(ReferrerPolicy::ReferrerPolicy::EmptyString));
 }
 
 // https://drafts.csswg.org/css-values-5/#apply-request-modifiers-from-url-value

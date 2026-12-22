@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AssertionFailure.h>
 #include <AK/Assertions.h>
 #include <AK/StringView.h>
 #include <LibCore/CrashHandler.h>
+#include <LibCore/InheritedHandles.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,13 +43,13 @@ static void print_relative_address(void const* function)
 
 int main(int argc, char** argv)
 {
-    if (argc != 3)
+    if (argc != 2)
         return 2;
-    auto handle = StringView { argv[1], strlen(argv[1]) }.to_number<int>();
-    if (!handle.has_value() || Core::CrashHandler::initialize(*handle).is_error())
+    auto record = Core::take_inherited_handle("crash-report"sv);
+    if (record.is_error() || Core::CrashHandler::initialize(record.value()).is_error())
         return 2;
 
-    StringView mode { argv[2], strlen(argv[2]) };
+    StringView mode { argv[1], strlen(argv[1]) };
     if (mode == "trap"sv) {
         print_relative_address(reinterpret_cast<void const*>(&trap));
         trap();
@@ -61,6 +63,11 @@ int main(int argc, char** argv)
         fail_verification();
     } else if (mode == "exit"sv) {
         return 0;
+    } else if (mode == "exit-with-1"sv) {
+        return 1;
+    } else if (mode == "main-error"sv) {
+        AK::report_main_returned_error("CreateFileW: Access is denied. (error=5)");
+        return 1;
     }
 #if defined(TEST_RUST_PANIC)
     if (mode == "rust-panic"sv)

@@ -12,8 +12,8 @@ use super::commands::*;
 use super::ffi_bytes::FfiBytes;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntPoint, JoinStyle,
-    ScalingMode, WindingRule,
+    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntPoint, IntSize,
+    JoinStyle, ScalingMode, WindingRule,
 };
 
 /// The stops of a gradient, as parallel arrays of colors and positions.
@@ -48,6 +48,7 @@ pub enum Paint<'a> {
         image: Option<ImageFrameResourceId>,
         repetition: Canvas2DPatternRepetition,
         transform: Option<AffineTransform>,
+        smoothing_enabled: bool,
     },
 }
 
@@ -183,9 +184,11 @@ impl InlineData<'_> {
                 image,
                 repetition,
                 transform,
+                smoothing_enabled,
             } => {
                 record.kind = Canvas2DPaintKind::Pattern;
                 record.pattern_has_image = image.is_some();
+                record.pattern_smoothing_disabled = !smoothing_enabled;
                 record.pattern_image_id = image.unwrap_or_default();
                 record.pattern_repetition = repetition;
                 record.pattern_transform = transform.into();
@@ -208,10 +211,10 @@ impl InlineData<'_> {
         }
     }
 
-    fn append_path(&mut self, path: &Path) -> DisplayListDataSpan {
+    fn append_path(&mut self, serialize: impl FnOnce(&mut Vec<u8>)) -> DisplayListDataSpan {
         let offset = self.align_to(std::mem::align_of::<u32>());
         let start = self.bytes.len();
-        path.serialize_into(self.bytes);
+        serialize(self.bytes);
         Self::span(offset, self.bytes.len() - start)
     }
 }
@@ -243,7 +246,7 @@ impl TapeWriter {
 
     pub fn fill_path(&mut self, path: &Path, paint: &Paint, winding_rule: WindingRule, compositing: &Compositing) {
         self.append_with_inline_data(|inline_data| Canvas2DFillPath {
-            path_data: inline_data.append_path(path),
+            path_data: inline_data.append_path(|bytes| path.serialize_into(bytes)),
             paint: inline_data.append_paint(paint),
             winding_rule,
             compositing: inline_data.append_compositing(compositing),
@@ -252,7 +255,7 @@ impl TapeWriter {
 
     pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
         self.append_with_inline_data(|inline_data| Canvas2DStrokePath {
-            path_data: inline_data.append_path(path),
+            path_data: inline_data.append_path(|bytes| path.serialize_for_canvas_stroke_into(bytes)),
             paint: inline_data.append_paint(paint),
             thickness: stroke.thickness,
             cap_style: stroke.cap_style,
@@ -354,7 +357,7 @@ impl TapeWriter {
 
     pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
         self.append_with_inline_data(|inline_data| Canvas2DClipPath {
-            path_data: inline_data.append_path(path),
+            path_data: inline_data.append_path(|bytes| path.serialize_into(bytes)),
             winding_rule,
         });
     }
@@ -369,6 +372,16 @@ impl TapeWriter {
 
     pub fn put_image_frame(&mut self, frame_id: ImageFrameResourceId, position: IntPoint) {
         self.append_plain(&Canvas2DPutImageFrame { frame_id, position });
+    }
+
+    /// Writes `pixels`, the rows of unpremultiplied RGBA8888 pixels of a size, one after another, at the position.
+    pub fn put_pixels(&mut self, pixels: &[u8], position: IntPoint, size: IntSize, color_space: Canvas2DColorSpace) {
+        self.append_with_inline_data(|inline_data| Canvas2DPutPixels {
+            pixels: inline_data.append(pixels, 4),
+            position,
+            size,
+            color_space,
+        });
     }
 }
 
@@ -610,6 +623,7 @@ mod tests {
                 transform: Some(AffineTransform {
                     values: [1.0, 0.0, 0.0, 1.0, 3.0, 4.0],
                 }),
+                smoothing_enabled: true,
             },
             &Stroke {
                 thickness: 2.0,
@@ -755,5 +769,38 @@ mod tests {
             validate_canvas_2d_tape(&tape),
             Err("Display list command has an invalid enum value")
         );
+    }
+
+    #[test]
+    fn pixels_that_do_not_fill_their_size_are_rejected() {
+        for (pixel_count, size, valid) in [
+            (4, IntSize { width: 2, height: 2 }, true),
+            (3, IntSize { width: 2, height: 2 }, false),
+            (5, IntSize { width: 2, height: 2 }, false),
+            (0, IntSize { width: 0, height: 0 }, false),
+            (4, IntSize { width: -2, height: -2 }, false),
+            (
+                4,
+                IntSize {
+                    width: i32::MAX,
+                    height: i32::MAX,
+                },
+                false,
+            ),
+        ] {
+            let mut writer = TapeWriter::default();
+            writer.put_pixels(
+                &vec![0; pixel_count * 4],
+                IntPoint { x: 0, y: 0 },
+                size,
+                Canvas2DColorSpace::Srgb,
+            );
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err("Canvas 2D pixels do not fill their size")
+            };
+            assert_eq!(validate_canvas_2d_tape(writer.bytes()), expected);
+        }
     }
 }

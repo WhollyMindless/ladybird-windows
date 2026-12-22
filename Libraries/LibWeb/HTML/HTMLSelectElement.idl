@@ -20,11 +20,11 @@ interface HTMLSelectElement : HTMLElement {
     [CEReactions, ImplementedIn=Rust] undefined add((HTMLOptionElement or HTMLOptGroupElement) element, optional (HTMLElement or long)? before = null);
     [CEReactions, ImplementedIn=Rust, ImplementedAs=remove] undefined remove(); // ChildNode overload
     [CEReactions, ImplementedIn=Rust, ImplementedAs=remove_option] undefined remove(long index);
-    [FIXME, CEReactions] setter undefined (unsigned long index, HTMLOptionElement? option);
+    [CEReactions] setter undefined (unsigned long index, HTMLOptionElement? option);
 
     [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection selectedOptions;
-    [ImplementedIn=Rust] attribute long selectedIndex;
-    [ImplementedIn=Rust] attribute DOMString value;
+    [CEReactions, ImplementedIn=Rust] attribute long selectedIndex;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString value;
 
     [ImplementedIn=Rust] readonly attribute boolean willValidate;
     [ImplementedIn=Rust] readonly attribute ValidityState validity;
@@ -33,7 +33,7 @@ interface HTMLSelectElement : HTMLElement {
     [ImplementedIn=Rust] boolean reportValidity();
     [ImplementedIn=Rust] undefined setCustomValidity(DOMString error);
 
-    undefined showPicker();
+    [ImplementedIn=Rust] undefined showPicker();
 
-    [ImplementedIn=Rust, CppGetter] readonly attribute NodeList labels;
+    [ImplementedIn=Rust] readonly attribute NodeList labels;
 };

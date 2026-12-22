@@ -9,12 +9,19 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
-use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libjs_rust::api::{GcRefCell, Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, implementation_of};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::global_object::CppWindow;
+use crate::bindings::interface::{
+    InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, create_dictionary_object, implementation_of,
+    set_dictionary_member,
+};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::html::navigator::Navigator;
 use crate::media_session::media_metadata::MediaMetadata;
 
 unsafe extern "C" {
@@ -57,6 +64,31 @@ pub(crate) enum MediaSessionAction {
     Voiceactivity,
 }
 
+impl MediaSessionAction {
+    /// The string of the enumeration value.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::Seekbackward => "seekbackward",
+            Self::Seekforward => "seekforward",
+            Self::Previoustrack => "previoustrack",
+            Self::Nexttrack => "nexttrack",
+            Self::Skipad => "skipad",
+            Self::Stop => "stop",
+            Self::Seekto => "seekto",
+            Self::Togglemicrophone => "togglemicrophone",
+            Self::Togglecamera => "togglecamera",
+            Self::Togglescreenshare => "togglescreenshare",
+            Self::Hangup => "hangup",
+            Self::Previousslide => "previousslide",
+            Self::Nextslide => "nextslide",
+            Self::Enterpictureinpicture => "enterpictureinpicture",
+            Self::Voiceactivity => "voiceactivity",
+        }
+    }
+}
+
 // https://w3c.github.io/mediasession/#dictdef-mediapositionstate
 pub(crate) struct MediaPositionState {
     pub(crate) duration: Option<f64>,
@@ -84,7 +116,7 @@ struct ActionHandler {
 // https://w3c.github.io/mediasession/#mediasession
 #[derive(Trace)]
 pub(crate) struct MediaSession {
-    window: CppCell,
+    window: CppWindow,
     metadata: GcRefCell<Option<Ref<MediaMetadata>>>,
     #[gc(untraced)]
     playback_state: Cell<MediaSessionPlaybackState>,
@@ -97,17 +129,31 @@ pub(crate) struct MediaSession {
 impl Wrappable for MediaSession {}
 
 impl MediaSession {
+    pub(crate) fn create(vm: &Vm, window: CppWindow) -> Ref<Self> {
+        allocate(vm, |_| Self {
+            window,
+            metadata: GcRefCell::new(None),
+            playback_state: Cell::new(MediaSessionPlaybackState::None),
+            action_handlers: GcRefCell::new(Vec::new()),
+            position_state: Cell::new(None),
+        })
+    }
+
     pub(crate) fn state_changed(&self) {
         // SAFETY: The cell keeps the Window alive.
         unsafe { web_media_session_state_changed(self.window.as_ptr()) };
     }
 
     // https://w3c.github.io/mediasession/#dom-mediasession-metadata
-    pub(crate) fn metadata(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<MediaMetadata>>> {
+    pub(crate) fn metadata(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<MediaMetadata>>> {
         Ok(*self.metadata.borrow())
     }
 
-    pub(crate) fn set_metadata(&self, cx: &mut CallContext, value: Option<Ref<MediaMetadata>>) -> WebIdlResult<()> {
+    pub(crate) fn set_metadata(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        value: Option<Ref<MediaMetadata>>,
+    ) -> WebIdlResult<()> {
         let vm = cx.vm();
 
         // 1. If the MediaSession's metadata is not null, set its media session to null.
@@ -129,11 +175,15 @@ impl MediaSession {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediasession-playbackstate
-    pub(crate) fn playback_state(&self, _: &mut CallContext) -> WebIdlResult<MediaSessionPlaybackState> {
+    pub(crate) fn playback_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<MediaSessionPlaybackState> {
         Ok(self.playback_state.get())
     }
 
-    pub(crate) fn set_playback_state(&self, _: &mut CallContext, value: MediaSessionPlaybackState) -> WebIdlResult<()> {
+    pub(crate) fn set_playback_state(
+        &self,
+        _: &BrandedCallContext<'_>,
+        value: MediaSessionPlaybackState,
+    ) -> WebIdlResult<()> {
         // On setting, the user agent MUST set the IDL attribute to the new value if it is a valid
         // MediaSessionPlaybackState value.
         self.playback_state.set(value);
@@ -147,7 +197,7 @@ impl MediaSession {
     // https://w3c.github.io/mediasession/#update-action-handler-algorithm
     pub(crate) fn set_action_handler(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         action: MediaSessionAction,
         handler: Option<CallbackFunction>,
     ) -> WebIdlResult<()> {
@@ -174,7 +224,7 @@ impl MediaSession {
     }
 
     // https://w3c.github.io/mediasession/#dom-mediasession-setpositionstate
-    pub(crate) fn set_position_state(&self, _: &mut CallContext, state: MediaPositionState) -> WebIdlResult<()> {
+    pub(crate) fn set_position_state(&self, _: &BrandedCallContext<'_>, state: MediaPositionState) -> WebIdlResult<()> {
         // 1. If state is an empty dictionary, clear the position state and abort these steps.
         if state.duration.is_none() && state.position.is_none() && state.playback_rate.is_none() {
             self.position_state.set(None);
@@ -224,22 +274,11 @@ impl MediaSession {
     }
 }
 
-/// A new MediaSession of the Window.
-///
-/// # Safety
-///
-/// `window` must be a live Window.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_media_session_create(vm: &Vm, window: *mut c_void) -> *mut c_void {
-    // SAFETY: The caller passes a live Window.
-    let window = unsafe { CppCell::from_raw(window) };
-    cell_into_abi(allocate(vm, |_| MediaSession {
-        window,
-        metadata: GcRefCell::new(None),
-        playback_state: Cell::new(MediaSessionPlaybackState::None),
-        action_handlers: GcRefCell::new(Vec::new()),
-        position_state: Cell::new(None),
-    }))
+pub extern "C" fn web_rust_media_session_of_window(window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
+    let vm = window.vm();
+    let navigator = Navigator::of_window(vm, &CppWindow::from_lent(window));
+    cell_into_abi(navigator.associated_media_session(vm))
 }
 
 /// The metadata of the MediaSession that `session` is, or null.
@@ -289,6 +328,64 @@ pub extern "C" fn web_rust_media_session_action_handler(
         .iter()
         .find(|entry| entry.action == action)
         .map_or(core::ptr::null_mut(), |entry| entry.handler.as_ptr())
+}
+
+/// The members of a MediaSessionActionDetails that handling a media session action gives, each with whether it is
+/// present. https://w3c.github.io/mediasession/#dictdef-mediasessionactiondetails
+#[repr(C)]
+pub struct MediaSessionActionDetails {
+    action: MediaSessionAction,
+    has_seek_offset: bool,
+    has_seek_time: bool,
+    has_fast_seek: bool,
+    fast_seek: bool,
+    seek_offset: f64,
+    seek_time: f64,
+}
+
+/// Runs the handler of the action in the MediaSession that `session` is with the details, step 7 of
+/// https://w3c.github.io/mediasession/#handle-media-session-action. The session has a handler for the action.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_media_session_run_action_handler(
+    session: &InterfaceCell,
+    details: &MediaSessionActionDetails,
+) {
+    let handler = session
+        .implementation::<MediaSession>()
+        .action_handlers
+        .borrow()
+        .iter()
+        .find(|entry| entry.action == details.action)
+        .map(|entry| entry.handler.clone())
+        .expect("the session has a handler for the action");
+
+    let vm = session.vm();
+
+    // 7. Run handler with the details parameter set to: MediaSessionActionDetails.
+    // NB: The details object is created in the realm of the handler, with its members in this order.
+    with_call_context(vm, handler.callback_realm(), |cx| {
+        let details_object = create_dictionary_object(cx);
+        let set = |name: &str, value: Value| {
+            set_dictionary_member(cx, details_object, &PropertyKey::from_utf8(name), value).must();
+        };
+        set(
+            "action",
+            Value::from_string(PrimitiveString::create_from_ascii(
+                vm,
+                details.action.as_str().as_bytes(),
+            )),
+        );
+        if details.has_seek_offset {
+            set("seekOffset", Value::from_f64(details.seek_offset));
+        }
+        if details.has_seek_time {
+            set("seekTime", Value::from_f64(details.seek_time));
+        }
+        if details.has_fast_seek {
+            set("fastSeek", if details.fast_seek { Value::TRUE } else { Value::FALSE });
+        }
+        handler.invoke_and_report(vm, (), (Value::from_object(details_object),));
+    });
 }
 
 /// The supported media session actions of the MediaSession that `session` is, as a mask of the bits that the actions

@@ -5,6 +5,7 @@
  */
 
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
@@ -13,6 +14,10 @@
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/StorageJar.h>
 
 namespace WebView {
@@ -20,15 +25,37 @@ namespace WebView {
 static u64 s_next_id { 1 };
 
 BrowsingSession::BrowsingSession(IsPrivate is_private)
-    : m_id(s_next_id++)
+    : service_worker_registry(make<ServiceWorkerRegistry>(*this))
+    , m_id(s_next_id++)
     , m_is_private(is_private)
 {
 }
 
+bool BrowsingSession::may_start_download() const
+{
+    // A reset can replace the session before the old windows finish closing.
+    return m_is_private == IsPrivate::No || Application::private_session_if_open().ptr() == this;
+}
+
+void BrowsingSession::remove_browsing_owner()
+{
+    VERIFY(m_browsing_owners);
+    if (--m_browsing_owners || m_is_private == IsPrivate::No || !Application::is_initialized())
+        return;
+
+    m_browsing_has_ended = true;
+    Application::the().private_browsing_did_end(*this);
+}
+
 BrowsingSession::~BrowsingSession()
 {
-    if (navigation_fetch_executor)
-        navigation_fetch_executor->shutdown();
+    if (m_is_private == IsPrivate::Yes && Application::is_initialized()) {
+        RequestServerManager::the().retire_session(*this);
+        if (!m_browsing_has_ended)
+            Application::the().private_browsing_did_end(*this);
+    }
+    if (fetch_executor)
+        fetch_executor->shutdown();
     IndexedDBRegistry::the().remove_session(m_id);
 }
 

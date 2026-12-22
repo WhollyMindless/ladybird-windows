@@ -14,7 +14,12 @@
 #include <LibCore/Promise.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <errno.h>
-#include <pthread.h>
+
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#else
+#    include <pthread.h>
+#endif
 
 namespace Core {
 
@@ -51,8 +56,23 @@ struct ThreadEventQueue::Private {
     Vector<QueuedEvent> queued_events;
     // Only the queue's own thread reads and writes this.
     size_t processing_depth { 0 };
+    size_t undispatched_events { 0 };
 };
 
+#if defined(AK_OS_WINDOWS)
+static constinit thread_local ThreadEventQueue* s_current_thread_event_queue = nullptr;
+
+struct CurrentThreadEventQueueOwner {
+    ~CurrentThreadEventQueueOwner()
+    {
+        if (RtlDllShutdownInProgress())
+            return;
+        ThreadEventQueue::destroy_current();
+    }
+};
+
+static thread_local CurrentThreadEventQueueOwner s_current_thread_event_queue_owner;
+#else
 static pthread_key_t s_current_thread_event_queue_key;
 
 static auto& current_thread_event_queue_key_once()
@@ -60,9 +80,24 @@ static auto& current_thread_event_queue_key_once()
     static NeverDestroyed<OnceFlag> once;
     return *once;
 }
+#endif
+
+static void set_current_thread_event_queue(ThreadEventQueue* queue)
+{
+#if defined(AK_OS_WINDOWS)
+    if (queue)
+        (void)s_current_thread_event_queue_owner;
+    s_current_thread_event_queue = queue;
+#else
+    pthread_setspecific(s_current_thread_event_queue_key, queue);
+#endif
+}
 
 ThreadEventQueue* ThreadEventQueue::current_or_null()
 {
+#if defined(AK_OS_WINDOWS)
+    return s_current_thread_event_queue;
+#else
     call_once(current_thread_event_queue_key_once(), [] {
         pthread_key_create(&s_current_thread_event_queue_key, [](void* value) {
             if (value)
@@ -71,6 +106,7 @@ ThreadEventQueue* ThreadEventQueue::current_or_null()
     });
 
     return static_cast<ThreadEventQueue*>(pthread_getspecific(s_current_thread_event_queue_key));
+#endif
 }
 
 ThreadEventQueue& ThreadEventQueue::current()
@@ -78,7 +114,7 @@ ThreadEventQueue& ThreadEventQueue::current()
     auto* ptr = current_or_null();
     if (!ptr) {
         ptr = new ThreadEventQueue;
-        pthread_setspecific(s_current_thread_event_queue_key, ptr);
+        set_current_thread_event_queue(ptr);
     }
     return *ptr;
 }
@@ -87,7 +123,7 @@ void ThreadEventQueue::destroy_current()
 {
     // An event's receiver may post another event as it is freed, which makes the thread a new queue.
     while (auto* queue = current_or_null()) {
-        pthread_setspecific(s_current_thread_event_queue_key, nullptr);
+        set_current_thread_event_queue(nullptr);
         delete queue;
     }
 }
@@ -97,7 +133,24 @@ ThreadEventQueue::ThreadEventQueue()
 {
 }
 
-ThreadEventQueue::~ThreadEventQueue() = default;
+ThreadEventQueue::~ThreadEventQueue()
+{
+    discard_pending_events();
+}
+
+void ThreadEventQueue::discard_pending_events()
+{
+    // An event may post another to this queue as it is freed, so the queue empties until nothing is left.
+    while (true) {
+        Vector<Private::QueuedEvent> events;
+        {
+            MutexLocker lock(m_private->mutex);
+            if (m_private->queued_events.is_empty())
+                break;
+            events = move(m_private->queued_events);
+        }
+    }
+}
 
 void ThreadEventQueue::post_event(Core::EventReceiver* receiver, Core::Event::Type event_type)
 {
@@ -135,9 +188,15 @@ size_t ThreadEventQueue::process()
     }
 
     ++m_private->processing_depth;
-    ScopeGuard leave = [this] { --m_private->processing_depth; };
+    auto undispatched_events_of_outer_batch = m_private->undispatched_events;
+    ScopeGuard leave = [&] {
+        --m_private->processing_depth;
+        m_private->undispatched_events = undispatched_events_of_outer_batch;
+    };
 
+    auto undispatched_events = events.size();
     for (auto& queued_event : events) {
+        m_private->undispatched_events = undispatched_events_of_outer_batch + --undispatched_events;
         if (auto receiver = queued_event.receiver.strong_ref()) {
             switch (queued_event.event_type) {
             case Event::Type::Timer: {
@@ -168,6 +227,11 @@ size_t ThreadEventQueue::process()
 bool ThreadEventQueue::is_processing_nested() const
 {
     return m_private->processing_depth > 1;
+}
+
+bool ThreadEventQueue::has_undispatched_events() const
+{
+    return m_private->undispatched_events > 0;
 }
 
 bool ThreadEventQueue::has_pending_events() const

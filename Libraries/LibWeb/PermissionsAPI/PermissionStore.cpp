@@ -4,12 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/Page/Page.h>
@@ -56,7 +54,7 @@ PermissionStore& PermissionStore::the()
 
 extern "C" {
 // Defined in Bindings/Rust/src/permissions_api/exports.rs.
-bool web_rust_permissions_api_update_statuses_of_this_agent(JSVM*, u64 revision, bool store_changed);
+bool web_rust_permissions_api_update_statuses_of_this_agent(u64 revision, bool store_changed);
 }
 
 Optional<PermissionStoreEntry> PermissionStore::get_permission_store_entry(Web::Permissions::PermissionName name, URL::Origin const& key)
@@ -129,7 +127,7 @@ void PermissionStore::apply_snapshot(Web::Permissions::PermissionSnapshot snapsh
     if (notify == Notify::No)
         return;
 
-    if (!web_rust_permissions_api_update_statuses_of_this_agent(JS::HostABI::vm_to_abi(JS::VM::the()), snapshot.revision, changed))
+    if (!web_rust_permissions_api_update_statuses_of_this_agent(snapshot.revision, changed))
         return;
 
     // Only a window agent has documents.
@@ -141,14 +139,12 @@ void PermissionStore::apply_snapshot(Web::Permissions::PermissionSnapshot snapsh
         auto document = navigable.active_document();
         if (!document || !document->window())
             continue;
-        if (auto navigator = document->window()->navigator_if_created(); navigator) {
-            if (auto media_devices = navigator->media_devices_if_created())
-                media_devices->end_tracks_without_permission();
-        }
+        if (auto media_devices = document->window()->media_devices_if_created())
+            media_devices->end_tracks_without_permission();
     }
 }
 
-Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::PermissionName name, URL::Origin const& key, Page& page)
+Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::PermissionName name, URL::Origin const& key, HTML::EnvironmentSettingsObject& settings)
 {
     // NB: The caller holds the lock.
     auto default_state = [&] {
@@ -177,7 +173,7 @@ Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::Pe
     }();
     if (!is_cached) {
         // No status has seen this site's state yet, so there's nothing to tell them about.
-        if (auto snapshot = page.client().page_did_request_permission_snapshot(key); snapshot.has_value())
+        if (auto snapshot = settings.page().client().page_did_request_permission_snapshot(settings.id); snapshot.has_value())
             apply_snapshot(snapshot.release_value(), Notify::No);
     }
 

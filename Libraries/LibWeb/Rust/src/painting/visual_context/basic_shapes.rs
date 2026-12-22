@@ -17,7 +17,7 @@ use crate::painting::{paintable_geometry, style_queries};
 use libgfx_rust::path::Path;
 use libgfx_rust::{FloatPoint, FloatSize, WindingRule};
 
-pub(super) mod basic_shape_kind {
+pub(crate) mod basic_shape_kind {
     pub const INSET: u8 = 0;
     pub const CIRCLE: u8 = 3;
     pub const ELLIPSE: u8 = 4;
@@ -132,15 +132,26 @@ fn radial_size_components(radius: &StyleValueData) -> Vec<RadialSizeComponent<'_
     components
 }
 
+/// The radius of a circle gradient, where a zero radius becomes an arbitrarily small one.
+/// https://drafts.csswg.org/css-images-3/#degenerate-radials
 pub(crate) fn resolve_circle_size(
     radius: &StyleValueData,
     center: CssPixelPoint,
     reference_box: CssPixelRect,
 ) -> CssPixels {
+    let resolved_size = resolve_circle_radius(radius, center, reference_box);
+    if resolved_size == CssPixels::from_raw(0) {
+        return CssPixels::from_raw(1);
+    }
+    resolved_size
+}
+
+/// The radius of a circle() shape or circle gradient, which can be zero.
+fn resolve_circle_radius(radius: &StyleValueData, center: CssPixelPoint, reference_box: CssPixelRect) -> CssPixels {
     let components = radial_size_components(radius);
     assert!(components.len() == 1);
     let component = &components[0];
-    let resolved_size = if component.is_extent {
+    if component.is_extent {
         match component.extent {
             radial_extent::CLOSEST_SIDE => {
                 let side_distances = side_shape(center, reference_box, true);
@@ -164,11 +175,7 @@ pub(crate) fn resolve_circle_size(
                 .to_float()
                 .max(0.0),
         )
-    };
-    if resolved_size == CssPixels::from_raw(0) {
-        return CssPixels::from_raw(1);
     }
-    resolved_size
 }
 
 fn ellipse_corner_shape(center: CssPixelPoint, reference_box: CssPixelRect, take_farthest: bool) -> CssPixelSize {
@@ -180,6 +187,9 @@ fn ellipse_corner_shape(center: CssPixelPoint, reference_box: CssPixelRect, take
     if height == CssPixels::from_raw(0) {
         return CssPixelSize::new(CssPixels::from_raw(i32::MAX), CssPixels::from_raw(1));
     }
+    if width == CssPixels::from_raw(0) {
+        return CssPixelSize::new(CssPixels::from_raw(1), CssPixels::from_raw(i32::MAX));
+    }
 
     let aspect_ratio = crate::css::css_pixels::CssPixelFraction::ratio_of(width, height);
     let p_x = corner.x - center.x;
@@ -189,11 +199,29 @@ fn ellipse_corner_shape(center: CssPixelPoint, reference_box: CssPixelRect, take
     CssPixelSize::new(radius_a, radius_b)
 }
 
+/// The radii of an ellipse gradient, where a zero radius becomes an arbitrarily small one and the other an arbitrarily
+/// large one.
+/// https://drafts.csswg.org/css-images-3/#degenerate-radials
 pub(crate) fn resolve_ellipse_size(
     radius: &StyleValueData,
     center: CssPixelPoint,
     reference_box: CssPixelRect,
 ) -> CssPixelSize {
+    let resolved_size = resolve_ellipse_radii(radius, center, reference_box);
+    let zero = CssPixels::from_raw(0);
+    let arbitrary_small_number = CssPixels::from_raw(1);
+    let arbitrary_large_number = CssPixels::from_raw(i32::MAX);
+    if resolved_size.width <= zero {
+        return CssPixelSize::new(arbitrary_small_number, arbitrary_large_number);
+    }
+    if resolved_size.height <= zero {
+        return CssPixelSize::new(arbitrary_large_number, arbitrary_small_number);
+    }
+    resolved_size
+}
+
+/// The radii of an ellipse() shape or ellipse gradient, either of which can be zero.
+fn resolve_ellipse_radii(radius: &StyleValueData, center: CssPixelPoint, reference_box: CssPixelRect) -> CssPixelSize {
     let components = radial_size_components(radius);
     assert!(components.len() == 1 || components.len() == 2);
     let resolve_component = |component: &RadialSizeComponent<'_>, reference_size: CssPixels| -> CssPixelSize {
@@ -210,20 +238,13 @@ pub(crate) fn resolve_ellipse_size(
             CssPixelSize::new(value, value)
         }
     };
-    let resolved_size = CssPixelSize::new(
-        resolve_component(&components[0], reference_box.width).width,
-        resolve_component(components.last().unwrap(), reference_box.height).height,
-    );
     let zero = CssPixels::from_raw(0);
-    let arbitrary_small_number = CssPixels::from_raw(1);
-    let arbitrary_large_number = CssPixels::from_raw(i32::MAX);
-    if resolved_size.width <= zero {
-        return CssPixelSize::new(arbitrary_small_number, arbitrary_large_number);
-    }
-    if resolved_size.height <= zero {
-        return CssPixelSize::new(arbitrary_large_number, arbitrary_small_number);
-    }
-    resolved_size
+    CssPixelSize::new(
+        resolve_component(&components[0], reference_box.width).width.max(zero),
+        resolve_component(components.last().unwrap(), reference_box.height)
+            .height
+            .max(zero),
+    )
 }
 
 pub(crate) fn position_resolved(position: Option<&StyleValueData>, rect: CssPixelRect) -> CssPixelPoint {
@@ -272,9 +293,13 @@ fn inset_to_path(
     if resolved_top + resolved_bottom > reference_box.height.to_float()
         || resolved_left + resolved_right > reference_box.width.to_float()
     {
-        let s_vertical = resolved_top + resolved_bottom;
-        let s_horizontal = resolved_left + resolved_right;
-        let f = (reference_box.height.to_float() / s_vertical).min(reference_box.width.to_float() / s_horizontal);
+        // NB: Only a pair that adds up to more than its dimension lowers the factor, which a pair with a negative inset
+        //     might otherwise turn negative.
+        let factor_of = |sum: f32, size: f32| if sum > size { size / sum } else { 1.0 };
+        let f = factor_of(resolved_top + resolved_bottom, reference_box.height.to_float()).min(factor_of(
+            resolved_left + resolved_right,
+            reference_box.width.to_float(),
+        ));
         resolved_top *= f;
         resolved_right *= f;
         resolved_bottom *= f;
@@ -316,7 +341,20 @@ fn inset_to_path(
     rounded_rect_path(top_edge, right_edge, bottom_edge, left_edge, radii)
 }
 
-fn rounded_rect_path(top_edge: f32, right_edge: f32, bottom_edge: f32, left_edge: f32, radii: BorderRadii) -> Path {
+pub(crate) fn rounded_rect_path(
+    top_edge: f32,
+    right_edge: f32,
+    bottom_edge: f32,
+    left_edge: f32,
+    mut radii: BorderRadii,
+) -> Path {
+    // https://drafts.csswg.org/css-backgrounds-3/#corner-shaping
+    // If either length is zero, the corner is square, not rounded.
+    for corner in radii.values.as_chunks_mut::<2>().0 {
+        if corner[0] <= CssPixels::default() || corner[1] <= CssPixels::default() {
+            corner.fill(CssPixels::default());
+        }
+    }
     if !radii.has_any_radius() {
         return path_from_resolved_rect(top_edge, right_edge, bottom_edge, left_edge);
     }
@@ -423,7 +461,7 @@ fn circle_to_path(
         .optional_data()
         .filter(|value| matches!(value, StyleValueData::Position { .. }));
     let center = position_resolved(position_value, translated_reference_box);
-    let radius_px = resolve_circle_size(radius.data(), center, translated_reference_box).to_float();
+    let radius_px = resolve_circle_radius(radius.data(), center, translated_reference_box).to_float();
     let center_x = center.x.to_float();
     let center_y = center.y.to_float();
     // NB: The circle is traced in quarter arcs from its rightmost point, as SVG traces a <circle>, so that both
@@ -487,7 +525,7 @@ fn ellipse_to_path(
         .optional_data()
         .filter(|value| matches!(value, StyleValueData::Position { .. }));
     let center = position_resolved(position_value, translated_reference_box);
-    let size = resolve_ellipse_size(radius.data(), center, translated_reference_box);
+    let size = resolve_ellipse_radii(radius.data(), center, translated_reference_box);
     let center_x = center.x.to_float();
     let center_y = center.y.to_float();
     let radius_x = size.width.to_float();
@@ -546,29 +584,96 @@ fn ellipse_to_path(
     path
 }
 
-fn polygon_to_path(points: &crate::css::style_value::RetainedShapePointList, reference_box: CssPixelRect) -> Path {
+fn polygon_to_path(
+    radius: &RetainedStyleValueData,
+    points: &crate::css::style_value::RetainedShapePointList,
+    reference_box: CssPixelRect,
+) -> Path {
+    let vertices = points
+        .as_slice()
+        .iter()
+        .map(|point| {
+            let [x, y] = point.values();
+            FloatPoint {
+                x: LengthPercentageRef::over(x.data())
+                    .to_px(reference_box.width)
+                    .to_float(),
+                y: LengthPercentageRef::over(y.data())
+                    .to_px(reference_box.height)
+                    .to_float(),
+            }
+        })
+        .collect::<Vec<_>>();
     let mut path = Path::new();
-    let mut first = true;
-    for point in points.as_slice() {
-        let [x, y] = point.values();
-        let resolved_x = LengthPercentageRef::over(x.data())
-            .to_px(reference_box.width)
-            .to_float();
-        let resolved_y = LengthPercentageRef::over(y.data())
-            .to_px(reference_box.height)
-            .to_float();
-        if first {
-            path.move_to(FloatPoint {
-                x: resolved_x,
-                y: resolved_y,
-            });
-        } else {
-            path.line_to(FloatPoint {
-                x: resolved_x,
-                y: resolved_y,
-            });
+    let Some(&first) = vertices.first() else {
+        return path;
+    };
+    let requested_radius = match radius.optional_data() {
+        Some(radius) => LengthPercentageRef::over(radius)
+            .to_px(CssPixels::from_raw(0))
+            .to_float(),
+        None => 0.0,
+    };
+    if requested_radius <= 0.0 || vertices.len() < 3 {
+        path.move_to(first);
+        for &vertex in &vertices[1..] {
+            path.line_to(vertex);
         }
-        first = false;
+        path.close();
+        return path;
+    }
+
+    // https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-polygon
+    // The length is the radius of a circle whose center lies on the bisector of the smaller angle of the vertex, and
+    // that is tangential to both sides of the vertex. To avoid rounding more than half of any line segment, the
+    // rounding of each vertex must be clamped separately such that the radius is never more than the smaller of
+    // tan(angle/2) segment / 2 evaluated against both vertex line segments.
+    let edge = |from: FloatPoint, to: FloatPoint| {
+        let (dx, dy) = (f64::from(to.x - from.x), f64::from(to.y - from.y));
+        let length = ak::math::hypot(dx, dy);
+        (dx / length, dy / length, length)
+    };
+    // The rounding of the vertex at `index`: the points where its arc starts and ends, its radius, and whether it turns
+    // clockwise. None for a straight or reversing vertex, or one with an empty side, which has no rounding.
+    let corner = |index: usize| -> Option<(FloatPoint, FloatPoint, f32, bool)> {
+        let vertex = vertices[index];
+        let previous = vertices[(index + vertices.len() - 1) % vertices.len()];
+        let next = vertices[(index + 1) % vertices.len()];
+        let (incoming_x, incoming_y, incoming_length) = edge(previous, vertex);
+        let (outgoing_x, outgoing_y, outgoing_length) = edge(vertex, next);
+        let interior_angle = ak::math::acos((-(incoming_x * outgoing_x + incoming_y * outgoing_y)).clamp(-1.0, 1.0));
+        let tan_half_angle = ak::math::tan(interior_angle / 2.0);
+        if !(incoming_length > 0.0 && outgoing_length > 0.0 && tan_half_angle.is_finite() && tan_half_angle > 1e-9) {
+            return None;
+        }
+        let radius = f64::from(requested_radius)
+            .min(tan_half_angle * incoming_length / 2.0)
+            .min(tan_half_angle * outgoing_length / 2.0);
+        let tangent_distance = radius / tan_half_angle;
+        let along = |x: f64, y: f64, distance: f64| FloatPoint {
+            x: (f64::from(vertex.x) + x * distance) as f32,
+            y: (f64::from(vertex.y) + y * distance) as f32,
+        };
+        // NB: The arc turns the way the outline does, clockwise on screen where the cross product is positive.
+        Some((
+            along(incoming_x, incoming_y, -tangent_distance),
+            along(outgoing_x, outgoing_y, tangent_distance),
+            radius as f32,
+            incoming_x * outgoing_y - incoming_y * outgoing_x > 0.0,
+        ))
+    };
+    // NB: The outline starts where the rounding of the first vertex ends, which is the first vertex where that isn't
+    //     rounded, so an offset-path starts at its initial position, and ends with the rest of that rounding.
+    let first_corner = corner(0);
+    path.move_to(first_corner.map_or(vertices[0], |(_, end, _, _)| end));
+    for index in (1..vertices.len()).chain([0]) {
+        match if index == 0 { first_corner } else { corner(index) } {
+            Some((start, end, radius, turns_clockwise)) => {
+                path.line_to(start);
+                path.arc_to(end, radius, false, turns_clockwise);
+            }
+            None => path.line_to(vertices[index]),
+        }
     }
     path.close();
     path
@@ -757,7 +862,7 @@ pub(crate) fn basic_shape_device_path(
         basic_shape_kind::INSET => inset_to_path(v0, v1, v2, v3, v4, local_reference_box),
         basic_shape_kind::CIRCLE => circle_to_path(v0, v1, local_reference_box),
         basic_shape_kind::ELLIPSE => ellipse_to_path(v0, v1, local_reference_box),
-        basic_shape_kind::POLYGON => polygon_to_path(points, local_reference_box),
+        basic_shape_kind::POLYGON => polygon_to_path(v0, points, local_reference_box),
         basic_shape_kind::PATH => path.to_gfx_path(),
         basic_shape_kind::SHAPE => shape_to_path(points.as_slice(), commands.as_slice(), local_reference_box),
         _ => unreachable!("a computed basic shape holds a lowered kind"),
@@ -793,6 +898,40 @@ fn device_path_from_local_path(path: Path, reference_box: CssPixelRect, pixel_ra
 // view-box is border-box.
 // FIXME: For SVG elements without associated CSS layout box, the used value for content-box and padding-box is
 //        fill-box and for border-box and margin-box is stroke-box.
+// https://drafts.csswg.org/css-masking-1/#the-clip-path
+// For SVG elements without associated CSS layout box, the used value for content-box and padding-box is fill-box and
+// for border-box and margin-box is stroke-box.
+/// The reference box `geometry_box` names for an SVG element laid out by SVG, in absolute coordinates, or `None` for
+/// any other box.
+fn svg_element_reference_box(
+    layout_arena: &impl PaintRead,
+    slot: NodeSlotId,
+    geometry_box: u16,
+) -> Option<CssPixelRect> {
+    use crate::css::css_enums::transform_box;
+    if !layout_arena
+        .node_kind_if_live(slot)
+        .is_some_and(crate::painting::node_painting::is_svg)
+    {
+        return None;
+    }
+    let svg_geometry = paintable_geometry::committed_svg_geometry(layout_arena, slot)?;
+    let svg_box = match geometry_box {
+        keyword::CONTENT_BOX | keyword::PADDING_BOX | keyword::FILL_BOX => transform_box::FILL_BOX,
+        keyword::VIEW_BOX => transform_box::VIEW_BOX,
+        _ => transform_box::STROKE_BOX,
+    };
+    // NB: The content box of an SVG element's box is its stroke bounding box, so that maps the element's user units
+    //     into absolute coordinates.
+    let content_box = paintable_geometry::absolute_rect(layout_arena, slot);
+    let stroke_bounding_box =
+        crate::layout::svg_formatting_context::css_pixel_rect_of(svg_geometry.stroke_bounding_box);
+    Some(svg_geometry.transform_reference_box(svg_box).translated(
+        content_box.x - stroke_bounding_box.x,
+        content_box.y - stroke_bounding_box.y,
+    ))
+}
+
 fn used_geometry_box(geometry_box: u16) -> u16 {
     match geometry_box {
         keyword::FILL_BOX => keyword::CONTENT_BOX,
@@ -806,7 +945,7 @@ fn used_geometry_box(geometry_box: u16) -> u16 {
 // border-radius/margin is 1 or more, or margin is negative or zero, then the margin box corner radius is
 // max(border-radius + margin, 0). The margin box's corners are outset-adjusted given the element's border box,
 // border-radius, and the margin.
-fn margin_box_border_radii(
+pub(crate) fn margin_box_border_radii(
     border_box: CssPixelRect,
     radii: BorderRadii,
     [top, right, bottom, left]: [CssPixels; 4],
@@ -888,12 +1027,11 @@ fn geometry_box_path(
             )
         }
         keyword::MARGIN_BOX => {
-            let margin = paintable_geometry::committed_margin(layout_arena, slot);
             let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
             margin_box_border_radii(
                 border_box,
                 radii,
-                [margin.top, margin.right, margin.bottom, margin.left],
+                crate::painting::border_shape::margin_box_outsets(layout_arena, slot, style),
             )
         }
         _ => radii,
@@ -943,14 +1081,11 @@ pub(crate) fn compute_basic_shape_clip_path_data(
         _ => return None,
     };
     // If no reference box is specified, the border-box will be used as reference box.
-    let geometry_box = used_geometry_box(geometry_box.unwrap_or(keyword::BORDER_BOX));
-    let masking_area = crate::painting::border_shape::reference_box(
-        layout_arena,
-        slot,
-        style,
-        Some(geometry_box),
-        keyword::BORDER_BOX,
-    );
+    let specified_geometry_box = geometry_box.unwrap_or(keyword::BORDER_BOX);
+    let geometry_box = used_geometry_box(specified_geometry_box);
+    let masking_area = svg_element_reference_box(layout_arena, slot, specified_geometry_box).unwrap_or_else(|| {
+        crate::painting::border_shape::reference_box(layout_arena, slot, style, Some(geometry_box), keyword::BORDER_BOX)
+    });
     let (device_path, resolved_fill_rule) = match shape {
         Some(shape) => basic_shape_device_path(shape, masking_area, pixel_ratio),
         None => (

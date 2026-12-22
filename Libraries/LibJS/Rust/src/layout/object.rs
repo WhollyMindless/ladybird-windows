@@ -27,6 +27,7 @@ pub mod object_flag {
     pub const IS_GLOBAL_OBJECT: u16 = 1 << 11;
     pub const HAS_UNIMPLEMENTED_PROPERTIES: u16 = 1 << 12;
     pub const IS_HTMLDDA: u16 = 1 << 13;
+    pub const IS_GLOBAL_OBJECT_ACCESSOR: u16 = 1 << 14;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +46,7 @@ pub mod array_flags {
 }
 
 /// Packed and holey indexed storage keeps its capacity in a header right in front of the first element.
-pub const INDEXED_ELEMENTS_HEADER_SIZE: usize = 8;
+pub const INDEXED_ELEMENTS_HEADER_SIZE: usize = size_of::<u32>();
 
 /// An object starts with the shape and the array-like size in the first word of its cell header, which LibGC leaves
 /// to the cell, followed by the rest of the header.
@@ -70,7 +71,8 @@ pub struct Object {
     pub named_properties: Cell<*mut Value>,
     /// The packed or holey elements. A plain object has its inline storage start here instead, as long as
     /// `named_properties` points at this word, and moves it out of the way for its first indexed property. Nothing may
-    /// read this word without knowing that the object has packed, holey or dictionary indexed storage.
+    /// read this word of a plain object without knowing that the object has packed, holey or dictionary indexed
+    /// storage. An array always has a dedicated word here, null when it has no storage.
     pub indexed_elements: Cell<*mut Value>,
     pub inline_named_storage: [Cell<Value>; 0],
 }
@@ -112,13 +114,23 @@ pub mod typed_array_kind {
 
 pub const TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID: usize = usize::MAX;
 
+/// What a view, a typed array or a DataView, sees of its buffer. Both keep it right after their object, so compiled
+/// code reads it alike in both.
+#[repr(C)]
+pub struct ViewWindow {
+    /// The length of a typed array, in elements, or the byte length of a DataView.
+    pub length: ByteLengthSlot,
+    pub byte_offset: Cell<usize>,
+    /// The offset of the view's data in the cage, while its buffer can say where that is (see
+    /// `ArrayBuffer::cacheable_view_data_offset()`), and `TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID` otherwise.
+    pub cached_data_offset: Cell<usize>,
+}
+
 #[repr(C)]
 pub struct TypedArrayBase {
     pub base: Object,
+    pub window: ViewWindow,
     pub kind: Cell<u8>,
     pub element_size: Cell<u8>,
-    pub array_length: ByteLengthSlot,
-    pub byte_offset: Cell<usize>,
-    pub cached_data_offset: Cell<usize>,
     pub storage: TypedArrayBaseStorage,
 }

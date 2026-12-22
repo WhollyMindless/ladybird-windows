@@ -114,8 +114,8 @@ public:
 
     CellKind cell_kind() const { return m_cell_kind; }
 
-    // Whether the last collection marked the cell, which it keeps in the descriptor of the cell's block. Only meaningful
-    // from the end of marking until the cell's block is swept.
+    // Survivors keep their mark until the next full collection. A cell allocated in a block awaiting
+    // sweep can also carry a temporary mark to protect it from that sweep.
     bool is_marked() const;
 
     enum class State : bool {
@@ -362,6 +362,11 @@ public:
         // Visits a value that is reachable only while key is, such as a WeakMap entry's. Only marking tells them apart.
         // The caller must drop its entries whose key died, or the next collection reads a freed key.
         virtual void visit_ephemeron(Cell& key, NanBoxedValue const& value);
+
+        // Visits every cell of the heap that one of the words may refer to, the way a scan of the stack takes its
+        // words, and keeps those cells from moving. Only the thread that owns the heap may call this, and only while
+        // no allocator has cells of a block out to allocate from, as when the heap visits the edges of a cell.
+        void visit_conservatively(Heap const&, ReadonlySpan<FlatPtr> words);
 
         static size_t marker_offset();
 

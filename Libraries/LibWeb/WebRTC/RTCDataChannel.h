@@ -14,8 +14,6 @@
 
 namespace Web::WebRTC {
 
-using Bindings::RTCDataChannelInit;
-
 // https://w3c.github.io/webrtc-pc/#rtcdatachannel
 // RTCDataChannel is implemented in Bindings/Rust/src/web_rtc/rtc_data_channel.rs.
 class RTCDataChannel final : public Bindings::RustInterfaceCell {
@@ -31,7 +29,7 @@ public:
         BufferedAmountLow,
     };
 
-    [[nodiscard]] static GC::Ref<RTCDataChannel> create(JS::Realm&, u64 channel_id, Utf16String label, bool ordered, Optional<u16> max_packet_life_time, Optional<u16> max_retransmits, Utf16String protocol, bool negotiated, Optional<u16> id, Bindings::RTCDataChannelState);
+    [[nodiscard]] static GC::Ref<RTCDataChannel> create(HTML::EnvironmentSettingsObject&, u64 channel_id, Utf16String label, bool ordered, Optional<u16> max_packet_life_time, Optional<u16> max_retransmits, Utf16String protocol, bool negotiated, Optional<u16> id, Bindings::RTCDataChannelState);
 
     void set_ready_state(Bindings::RTCDataChannelState);
     void transport_event(TransportEvent);

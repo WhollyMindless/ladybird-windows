@@ -13,9 +13,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakInlines.h>
-#include <LibJS/Runtime/Intrinsics.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -24,7 +21,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaCapture/MediaStream.h>
@@ -35,7 +31,6 @@
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <math.h>
@@ -71,7 +66,7 @@ void ActiveMediaSessionTracker::media_element_became_audible(HTML::HTMLMediaElem
         m_controlled_elements.append({ element.unique_id(), document.unique_id(), ++m_activation_counter, true });
     }
 
-    auto session = document.window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document.window());
     // A session counts as paused until its media first plays, so a position the page set before that starts
     // advancing only once playback does.
     m_position_states.ensure(document.unique_id(), [&] {
@@ -139,7 +134,7 @@ void ActiveMediaSessionTracker::update_active_document()
 
 Bindings::MediaSessionPlaybackState ActiveMediaSessionTracker::actual_playback_state(DOM::Document& document)
 {
-    auto session = document.window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document.window());
 
     // https://w3c.github.io/mediasession/#actual-playback-state
     // If the declared playback state is playing, return playing.
@@ -162,7 +157,7 @@ void ActiveMediaSessionTracker::update_position_states()
 {
     for (auto& entry : m_position_states) {
         auto& document = as<DOM::Document>(*DOM::Node::from_unique_id(entry.key));
-        auto session = document.window()->navigator()->media_session();
+        auto session = MediaSession::of_window(*document.window());
         auto playback_state = actual_playback_state(document);
         auto& position = entry.value;
         if (position.explicit_position != session->position_state()) {
@@ -204,7 +199,7 @@ void ActiveMediaSessionTracker::handle_action(Bindings::MediaSessionAction actio
     // 3. If session is null, abort these steps.
     if (!document)
         return;
-    auto session = document->window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document->window());
 
     // 4. Let actions be session's supported media session actions.
     // 5. If actions does not contain the key action, abort these steps.
@@ -216,25 +211,23 @@ void ActiveMediaSessionTracker::handle_action(Bindings::MediaSessionAction actio
         return;
     }
 
-    // 6. Let handler be the MediaSessionActionHandler associated with the key action in actions.
-    auto& realm = handler->associated_realm();
-    HTML::TemporaryExecutionContext execution_context { realm };
-    auto details = JS::Object::create(realm, realm.intrinsics().object_prototype());
-    details->define_direct_property("action"_utf16_fly_string, JS::PrimitiveString::create(realm.vm(), Bindings::idl_enum_to_string(action)), JS::default_attributes);
-    if (seek_offset.has_value())
-        details->define_direct_property("seekOffset"_utf16_fly_string, JS::Value(*seek_offset), JS::default_attributes);
-    if (seek_time.has_value())
-        details->define_direct_property("seekTime"_utf16_fly_string, JS::Value(*seek_time), JS::default_attributes);
-    if (fast_seek.has_value())
-        details->define_direct_property("fastSeek"_utf16_fly_string, JS::Value(*fast_seek), JS::default_attributes);
-
     // 8. Run the activation notification steps in the browsing context associated with session.
     // AD-HOC: The spec grants activation after the callback. Grant it before the callback so the handler can use
     //         APIs that require user activation while responding to the user's media control.
     HTML::Window::run_activation_notification_steps(*document);
 
+    // 6. Let handler be the MediaSessionActionHandler associated with the key action in actions.
     // 7. Run handler with the details parameter set to: MediaSessionActionDetails.
-    (void)WebIDL::invoke_callback(*handler, {}, WebIDL::ExceptionBehavior::Report, { { details } });
+    MediaSession::ActionDetails details {
+        .action = action,
+        .has_seek_offset = seek_offset.has_value(),
+        .has_seek_time = seek_time.has_value(),
+        .has_fast_seek = fast_seek.has_value(),
+        .fast_seek = fast_seek.value_or(false),
+        .seek_offset = seek_offset.value_or(0),
+        .seek_time = seek_time.value_or(0),
+    };
+    session->run_action_handler(details);
 }
 
 void ActiveMediaSessionTracker::run_default_action(Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek)
@@ -408,7 +401,7 @@ void ActiveMediaSessionTracker::update_artwork()
     GC::Ptr<MediaMetadata> metadata;
     if (document) {
         document_id = document->unique_id();
-        metadata = document->window()->navigator()->media_session()->metadata();
+        metadata = MediaSession::of_window(*document->window())->metadata();
     }
     auto version = metadata ? metadata->artwork_version() : 0;
     if (document_id == m_artwork_document && metadata == m_artwork_metadata && version == m_artwork_version)
@@ -554,9 +547,9 @@ void ActiveMediaSessionTracker::fetch_next_artwork()
             if (generation == tracker.m_artwork_generation)
                 tracker.fetch_next_artwork();
         };
-        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), move(on_decoded), move(on_failed));
+        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), {}, move(on_decoded), move(on_failed));
     });
-    m_artwork_fetch_controller = Fetch::Fetching::fetch(settings.realm(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
+    m_artwork_fetch_controller = Fetch::Fetching::fetch(settings, request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
 }
 
 // The document the artwork list belongs to stopped being the active one mid-fetch. Forget it, so the next update builds
@@ -610,7 +603,7 @@ Optional<MediaSessionState> ActiveMediaSessionTracker::compute_state()
     if (!document)
         return {};
 
-    auto session = document->window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document->window());
     MediaSessionState state;
     state.activation_counter = m_activation_counter;
 
@@ -721,7 +714,7 @@ void ActiveMediaSessionTracker::report_state()
         GC::RootVector<GC::Ref<WebIDL::Promise>> waiters { move(m_artwork_waiters) };
         m_artwork_waiters.clear();
         for (auto const& promise : waiters) {
-            HTML::TemporaryExecutionContext context { WebIDL::promise_realm(promise) };
+            HTML::TemporaryExecutionContext context { WebIDL::promise_relevant_settings_object(promise) };
             WebIDL::resolve_promise(promise);
         }
     }

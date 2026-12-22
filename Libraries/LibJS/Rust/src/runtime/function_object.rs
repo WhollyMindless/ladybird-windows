@@ -5,6 +5,7 @@
  */
 
 use core::ops::Deref;
+use liballocator::Vector;
 
 use ak::Utf16String;
 use libjs_abi::Builtin;
@@ -18,6 +19,7 @@ use crate::layout::function_object::ecmascript_function_flags;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::class_field_definition::ClassElementName;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::Must;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
@@ -25,7 +27,7 @@ use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
-use crate::utf16::Utf16View;
+use crate::utf16::{Utf16View, to_utf16_fly_string};
 
 /// The internal methods of FunctionObject, which declares [[Call]] and leaves it to the classes extending it.
 pub static FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
@@ -117,6 +119,18 @@ impl FunctionObject {
         name_arg: &ClassElementName,
         prefix: Option<&str>,
     ) -> Gc<PrimitiveString> {
+        // OPTIMIZATION: Most functions are named by a string key and get no prefix. Their name is the string of the
+        //               key, which the functions of that name share where the VM still has it at hand.
+        if prefix.is_none()
+            && let ClassElementName::PropertyKey(property_key) = name_arg
+            && property_key.is_string()
+        {
+            if let Some(native_function) = self.as_native_function() {
+                native_function.set_initial_name(property_key.as_string().clone());
+            }
+            return PrimitiveString::create_from_fly_string(vm, property_key.as_string());
+        }
+
         let mut name: Utf16String = match name_arg {
             // 2. If Type(name) is Symbol, then
             ClassElementName::PropertyKey(property_key) if property_key.is_symbol() => {
@@ -127,7 +141,7 @@ impl FunctionObject {
                     None => Utf16String::default(),
                     // c. Else, set name to the string-concatenation of "[", description, and "]".
                     Some(description) => {
-                        let mut code_units: Vec<u16> = "[".encode_utf16().collect();
+                        let mut code_units: Vector<u16> = "[".encode_utf16().collect();
                         Utf16View::of_string(description).append_to(&mut code_units);
                         code_units.extend("]".encode_utf16());
                         Utf16String::from_utf16(&code_units)
@@ -148,13 +162,13 @@ impl FunctionObject {
 
         if let Some(native_function) = native_function {
             // a. Set F.[[InitialName]] to name.
-            native_function.set_initial_name(Utf16View::of_string(&name).to_utf16_fly_string());
+            native_function.set_initial_name(to_utf16_fly_string(&name));
         }
 
         // 5. If prefix is present, then
         if let Some(prefix) = prefix {
             // a. Set name to the string-concatenation of prefix, the code unit 0x0020 (SPACE), and name.
-            let mut code_units: Vec<u16> = prefix.encode_utf16().collect();
+            let mut code_units: Vector<u16> = prefix.encode_utf16().collect();
             code_units.push(u16::from(b' '));
             Utf16View::of_string(&name).append_to(&mut code_units);
             name = Utf16String::from_utf16(&code_units);
@@ -162,7 +176,7 @@ impl FunctionObject {
             // b. If F has an [[InitialName]] internal slot, then
             if let Some(native_function) = native_function {
                 // i. Optionally, set F.[[InitialName]] to name.
-                native_function.set_initial_name(Utf16View::of_string(&name).to_utf16_fly_string());
+                native_function.set_initial_name(to_utf16_fly_string(&name));
             }
         }
 
@@ -173,7 +187,7 @@ impl FunctionObject {
     pub fn set_function_name(&self, vm: &Vm, name_arg: &ClassElementName, prefix: Option<&str>) {
         // 1. Assert: F is an extensible object that does not have a "name" own property.
         assert!(self.extensible());
-        assert!(!self.storage_has(&vm.names.name));
+        assert!(!self.storage_has(&NAMES.name));
 
         let name = self.make_function_name(vm, name_arg, prefix);
 
@@ -185,8 +199,7 @@ impl FunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.name, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.name, &mut descriptor).must();
 
         // 7. Return unused.
     }
@@ -198,7 +211,7 @@ impl FunctionObject {
 
         // 1. Assert: F is an extensible object that does not have a "length" own property.
         assert!(self.extensible());
-        assert!(!self.storage_has(&vm.names.length));
+        assert!(!self.storage_has(&NAMES.length));
 
         // 2. Perform ! DefinePropertyOrThrow(F, "length", PropertyDescriptor { [[Value]]: 𝔽(length), [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }).
         let mut descriptor = PropertyDescriptor {
@@ -208,8 +221,7 @@ impl FunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.length, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.length, &mut descriptor).must();
 
         // 3. Return unused.
     }

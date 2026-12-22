@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Base64.h>
-#include <AK/Enumerate.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/Random.h>
@@ -13,6 +13,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/FaviconStore.h>
+#include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/BookmarkStore.h>
 
@@ -26,6 +27,7 @@ static constexpr auto URL_KEY = "url"sv;
 static constexpr auto TITLE_KEY = "title"sv;
 static constexpr auto FAVICON_KEY = "favicon"sv;
 static constexpr auto FAVICON_HASH_KEY = "faviconHash"sv;
+static constexpr auto FAVICON_IS_SITE_FALLBACK_KEY = "faviconIsSiteFallback"sv;
 static constexpr auto CHILDREN_KEY = "children"sv;
 static constexpr auto DATE_ADDED_KEY = "dateAdded"sv;
 static constexpr auto LAST_MODIFIED_KEY = "lastModified"sv;
@@ -77,6 +79,7 @@ static Vector<BookmarkItem> parse_bookmark_items(JsonArray const& array)
                     .url = url.release_value(),
                     .title = title.map([](auto title) { return title; }),
                     .favicon_hash = move(favicon_hash),
+                    .favicon_is_site_fallback = object.get_bool(FAVICON_IS_SITE_FALLBACK_KEY).value_or(false),
                 });
         } else if (type == TYPE_FOLDER) {
             Vector<BookmarkItem> children;
@@ -97,6 +100,20 @@ static Vector<BookmarkItem> parse_bookmark_items(JsonArray const& array)
     return items;
 }
 
+// Items are found by their IDs, so an item gets a new one if an item before it has the same. An empty ID is replaced as
+// well, since it stands for the bookmarks bar where the user chooses a folder.
+static void make_ids_unique(Vector<BookmarkItem>& items, HashTable<String>& seen_ids)
+{
+    for (auto& item : items) {
+        if (item.id.is_empty() || seen_ids.set(item.id) != HashSetResult::InsertedNewEntry) {
+            item.id = generate_random_uuid();
+            seen_ids.set(item.id);
+        }
+        if (item.is_folder())
+            make_ids_unique(item.folder().children, seen_ids);
+    }
+}
+
 static JsonObject serialize_bookmark_item(BookmarkItem const& item, BookmarkStore::FaviconReader const& read_favicon)
 {
     JsonObject object;
@@ -114,6 +131,8 @@ static JsonObject serialize_bookmark_item(BookmarkItem const& item, BookmarkStor
 
             if (bookmark.favicon_hash.has_value()) {
                 object.set(FAVICON_HASH_KEY, *bookmark.favicon_hash);
+                if (bookmark.favicon_is_site_fallback)
+                    object.set(FAVICON_IS_SITE_FALLBACK_KEY, true);
 
                 if (read_favicon) {
                     if (auto favicon_png = read_favicon(*bookmark.favicon_hash); favicon_png.has_value()) {
@@ -199,6 +218,9 @@ BookmarkStore BookmarkStore::create(ByteString bookmarks_path, WebView::FaviconS
     if (auto items = bookmarks_json.value().get_array(ITEMS_KEY); items.has_value())
         store.m_items = parse_bookmark_items(*items);
 
+    HashTable<String> ids;
+    make_ids_unique(store.m_items, ids);
+
     store.read_missing_favicons();
     return store;
 }
@@ -270,7 +292,7 @@ static Vector<BookmarkItem>& find_target_folder(Vector<BookmarkItem>& items, Opt
     return items;
 }
 
-void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id)
+void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id, bool favicon_is_site_fallback)
 {
     if (favicon_hash.has_value())
         cache_favicon(*favicon_hash);
@@ -283,6 +305,7 @@ void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<
             .url = move(url),
             .title = move(title),
             .favicon_hash = move(favicon_hash),
+            .favicon_is_site_fallback = favicon_is_site_fallback,
         },
     };
 
@@ -330,18 +353,28 @@ void BookmarkStore::import_items(JsonArray const& items_array)
         },
     });
 
+    HashTable<String> ids;
+    make_ids_unique(m_items, ids);
+
     read_missing_favicons();
     persist_bookmarks();
     notify_observers();
 }
 
-void BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title)
+void BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback)
 {
     auto item = find_mutable_item_by_id(id);
     if (!item.has_value() || !item->is_bookmark())
         return;
 
     auto& bookmark = item->bookmark();
+    if (!bookmark.url.equals(url, URL::ExcludeFragment::Yes)) {
+        if (favicon_hash.has_value())
+            cache_favicon(*favicon_hash);
+        bookmark.favicon_hash = move(favicon_hash);
+        bookmark.favicon_is_site_fallback = favicon_is_site_fallback;
+    }
+
     bookmark.url = move(url);
     bookmark.title = move(title);
     item->last_modified = UnixDateTime::now();
@@ -363,16 +396,50 @@ void BookmarkStore::edit_folder(StringView id, Optional<String> title)
     notify_observers();
 }
 
-void BookmarkStore::remove_item(StringView id)
+// Takes the items with the given IDs out of the tree. An item inside of a folder that is taken stays in that folder.
+static HashMap<String, BookmarkItem> take_items(Vector<BookmarkItem>& items, OrderedHashTable<String> const& ids)
 {
-    auto containing_item_list = find_containing_item_list(id);
-    if (!containing_item_list.has_value())
+    HashMap<String, BookmarkItem> taken_items;
+
+    auto take_items_from = [&](auto& self, Vector<BookmarkItem>& list) -> void {
+        list.remove_all_matching([&](BookmarkItem& item) {
+            if (!ids.contains(item.id))
+                return false;
+            auto id = item.id;
+            taken_items.set(move(id), move(item));
+            return true;
+        });
+
+        for (auto& item : list) {
+            if (item.is_folder())
+                self(self, item.folder().children);
+        }
+    };
+    take_items_from(take_items_from, items);
+
+    return taken_items;
+}
+
+static OrderedHashTable<String> to_id_set(ReadonlySpan<String> ids)
+{
+    OrderedHashTable<String> id_set;
+    for (auto const& id : ids)
+        id_set.set(id);
+    return id_set;
+}
+
+void BookmarkStore::remove_item(String const& id)
+{
+    remove_items({ &id, 1 });
+}
+
+void BookmarkStore::remove_items(ReadonlySpan<String> ids)
+{
+    if (take_items(m_items, to_id_set(ids)).is_empty())
         return;
 
-    if (containing_item_list->remove_all_matching([&](auto const& item) { return item.id == id; })) {
-        persist_bookmarks();
-        notify_observers();
-    }
+    persist_bookmarks();
+    notify_observers();
 }
 
 static bool is_descendant_of(BookmarkItem const& ancestor, StringView descendant_id)
@@ -390,78 +457,117 @@ static bool is_descendant_of(BookmarkItem const& ancestor, StringView descendant
     return false;
 }
 
-void BookmarkStore::move_item(StringView id, Optional<String const&> target_folder_id, size_t index)
+void BookmarkStore::move_item(String const& id, Optional<String const&> target_folder_id, size_t index)
+{
+    move_items({ &id, 1 }, target_folder_id, index);
+}
+
+void BookmarkStore::move_items(ReadonlySpan<String> ids, Optional<String const&> target_folder_id, size_t index)
 {
     if (target_folder_id.has_value()) {
-        if (id == *target_folder_id)
+        // The folder may have been deleted since the user chose it.
+        if (auto target = find_item_by_id(*target_folder_id); !target.has_value() || !target->is_folder())
             return;
 
-        auto item = find_item_by_id(id);
-        if (!item.has_value())
-            return;
+        for (auto const& id : ids) {
+            if (id == *target_folder_id)
+                return;
 
-        // Disallow moving a folder to one of its own descendents.
-        if (is_descendant_of(*item, *target_folder_id))
-            return;
-    }
-
-    auto source_list = find_containing_item_list(id);
-    if (!source_list.has_value())
-        return;
-
-    // Check if source and target are the same list before removal. We cannot hold a reference to the target list across
-    // the removal, as that may shift elements in memory and invalidate the reference.
-    bool same_list = &source_list.value() == &find_target_folder(m_items, target_folder_id);
-
-    Optional<BookmarkItem> moved_item;
-    Optional<size_t> item_index;
-
-    for (auto [i, item] : enumerate(*source_list)) {
-        if (item.id == id) {
-            moved_item = move(item);
-            item_index = i;
-
-            source_list->remove(i);
-            break;
+            // Disallow moving a folder to one of its own descendents.
+            if (auto item = find_item_by_id(id); item.has_value() && is_descendant_of(*item, *target_folder_id))
+                return;
         }
     }
 
-    if (!moved_item.has_value())
+    // The given IDs may be those of items in the tree, which move in memory once items are taken out of it.
+    auto id_set = to_id_set(ids);
+    auto target_id = target_folder_id.copy();
+
+    // The caller provides the index relative to the original list (before removal). Adjust for the moved items that were
+    // before the target position.
+    auto const& original_list = find_target_folder(m_items, target_folder_id);
+    index = min(index, original_list.size());
+    for (auto const& item : original_list.span().trim(index)) {
+        if (id_set.contains(item.id))
+            --index;
+    }
+
+    auto moved_items = take_items(m_items, id_set);
+    if (moved_items.is_empty())
         return;
 
-    // When moving within the same list, the caller provides the index relative to the original list (before removal).
-    // Adjust for the removed item if it was before the target position.
-    if (same_list && *item_index < index && index > 0)
-        --index;
+    // We cannot hold a reference to the target list across the removal, as that may shift elements in memory and
+    // invalidate the reference.
+    auto& target_list = find_target_folder(m_items, target_id);
+    auto now = UnixDateTime::now();
 
-    auto& target_list = find_target_folder(m_items, target_folder_id);
-    index = min(index, target_list.size());
+    for (auto const& id : id_set) {
+        auto item = moved_items.take(id);
+        if (!item.has_value())
+            continue;
 
-    target_list.insert(index, moved_item.release_value());
-    target_list[index].last_modified = UnixDateTime::now();
+        item->last_modified = now;
+        target_list.insert(index++, item.release_value());
+    }
 
     persist_bookmarks();
     notify_observers();
 }
 
-void BookmarkStore::update_favicon(URL::URL const& url, String favicon_hash)
+static void for_each_bookmark(Vector<BookmarkItem>& items, auto const& callback)
 {
-    auto item = find_bookmark_by_url(url);
-    if (!item.has_value() && !favicon_hashes().contains(favicon_hash))
+    for (auto& item : items) {
+        if (item.is_folder())
+            for_each_bookmark(item.folder().children, callback);
+        else
+            callback(item);
+    }
+}
+
+void BookmarkStore::update_favicon(URL::URL const& page_url, String const& favicon_hash, Optional<URL::URL const&> icon_url, ReadonlySpan<URL::URL> redirect_sources)
+{
+    auto normalized_page_url = WebView::favicon_page_url(page_url);
+    Optional<String> root_site;
+    if (icon_url.has_value() && WebView::is_root_favicon(page_url, *icon_url))
+        root_site = WebView::favicon_site_key(page_url);
+
+    bool favicon_is_referenced = false;
+    bool bookmarks_changed = false;
+    for_each_bookmark(m_items, [&](BookmarkItem& item) {
+        auto& bookmark = item.bookmark();
+        favicon_is_referenced |= bookmark.favicon_hash == favicon_hash;
+
+        auto normalized_bookmark_url = WebView::favicon_page_url(bookmark.url);
+        auto matches_page = normalized_bookmark_url.equals(normalized_page_url, URL::ExcludeFragment::Yes)
+            || any_of(redirect_sources, [&](auto const& source) {
+                   return normalized_bookmark_url.equals(WebView::favicon_page_url(source), URL::ExcludeFragment::Yes);
+               });
+        auto matches_site = root_site.has_value() && root_site == WebView::favicon_site_key(bookmark.url);
+        if (!matches_page) {
+            if (!matches_site)
+                return;
+            if (!bookmark.favicon_is_site_fallback && bookmark.favicon_hash.has_value() && m_favicons.contains(*bookmark.favicon_hash))
+                return;
+        }
+
+        favicon_is_referenced = true;
+        if (bookmark.favicon_hash == favicon_hash && bookmark.favicon_is_site_fallback == matches_site)
+            return;
+
+        bookmark.favicon_hash = favicon_hash;
+        bookmark.favicon_is_site_fallback = matches_site;
+        item.last_modified = UnixDateTime::now();
+        bookmarks_changed = true;
+    });
+
+    if (!favicon_is_referenced)
         return;
 
     auto favicon_became_available = cache_favicon(favicon_hash);
-    auto hash_changed = item.has_value() && item->bookmark().favicon_hash != favicon_hash;
-
-    if (hash_changed) {
-        auto& bookmark = const_cast<BookmarkItem::Bookmark&>(item->bookmark());
-        bookmark.favicon_hash = move(favicon_hash);
-        const_cast<BookmarkItem&>(*item).last_modified = UnixDateTime::now();
-
+    if (bookmarks_changed)
         persist_bookmarks();
-    }
 
-    if (hash_changed || favicon_became_available)
+    if (bookmarks_changed || favicon_became_available)
         notify_observers();
 }
 
@@ -470,35 +576,6 @@ Optional<ByteBuffer> BookmarkStore::favicon_png(String const& favicon_hash) cons
     if (auto favicon = m_favicons.get(favicon_hash); favicon.has_value())
         return *favicon;
     return {};
-}
-
-static Optional<Vector<BookmarkItem>&> find_containing_item_list_impl(Vector<BookmarkItem>& items, StringView id)
-{
-    for (auto& item : items) {
-        if (!item.is_folder())
-            continue;
-
-        auto& children = item.folder().children;
-        for (auto const& child : children) {
-            if (child.id == id)
-                return children;
-        }
-
-        if (auto found = find_containing_item_list_impl(children, id); found.has_value())
-            return found;
-    }
-
-    return {};
-}
-
-Optional<Vector<BookmarkItem>&> BookmarkStore::find_containing_item_list(StringView id)
-{
-    for (auto const& item : m_items) {
-        if (item.id == id)
-            return m_items;
-    }
-
-    return find_containing_item_list_impl(m_items, id);
 }
 
 JsonValue BookmarkStore::serialize_items(FaviconReader const& read_favicon) const
