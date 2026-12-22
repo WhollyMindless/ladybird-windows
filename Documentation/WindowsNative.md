@@ -89,6 +89,16 @@ The standalone host check can be run from a scratch directory:
 cmake -DEXPECTED_TRIPLET=x64-windows -P C:/path/to/ladybird/Meta/CMake/tests/vcpkg_host_triplet.cmake
 ```
 
+## Validation on 2026-12-22
+
+The clean Windows 11 x64 Release build at `96cf994fdf9` passed the toolchain and host triplet checks,
+built all 66 dependencies, and completed all 2,500 Ninja steps with Clang-CL 22.1.8 and Rust 1.98.0.
+
+With isolated profiles, headless Ladybird ran JavaScript in a local HTML file, loaded page text over HTTPS
+from `https://example.com/`, and rendered an 800 × 600 screenshot of a loopback test page. That page used
+`navigator.storage.getDirectory()` to create, write, read back, and delete a file. All three runs exited
+with code 0 and empty standard error. This update was tested headlessly only.
+
 ## Initial validation on 2026-12-04
 
 - [x] Fork and local upstream remote configured.
